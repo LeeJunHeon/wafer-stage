@@ -26,6 +26,7 @@ MARKER_N = 3                                       # 헤드 마커: 가장 최�
 SNAP_MM = 8.0                                      # 판 사진을 누른 자리가 샘플 가운데에서 이 안이면 그 샘플의 핀 놓을 자리(pin)로 붙는다
 AT_TOL_MM = 0.2                                    # "그 자리에 있다"고 보는 차이
 LOWER_TOL_MM = 0.05                                # 샘플로 이동한 뒤 내리기 전: st 로 다시 읽은 X · Y 가 목표와 이 안이어야 내린다
+WAFER_GRID_KEYS = ("pin_long_mm", "pin_short_mm", "pin_long_axis", "wafer_gap_long_mm", "wafer_gap_short_mm", "wafer_edge_mm")   # 자동 격자를 정하는 설정
 
 
 class Prep:
@@ -40,6 +41,9 @@ class Prep:
         self.pos_off_mm = None                      # 마지막 위치 확인 결과(mm)
         self._pos_block = False                     # 위치 확인 경보(측정 시작 막음) - pos_block 으로 읽고 쓴다
         self.samples = []
+        self.wafer = None                           # 인식한 웨이퍼 {"center", "d_mm", "resid_mm", "outline"} (판 mm) | None
+        self._grid_sig = None                       # 자동 격자를 만든 설정(WAFER_GRID_KEYS 값) - 바뀌면 다시 만들거나 알림
+        self.spots_edited = False                   # 측정 점을 사람이 고쳤는가(추가 · 옮기기 · 지우기 - 설정이 바뀌어도 자동으로 다시 만들지 않는다)
         self.find_info = None                       # {"t", "n", "notes", "path", "ms"}
         self.last_click = None                      # 판 사진에서 마지막으로 누른 자리 {"px": 사진 픽셀, "plate": 판 mm}
         self.contact = {"active": False, "z": None, "text": "", "result": None, "fail": ""}
@@ -1060,26 +1064,36 @@ class Prep:
             raise Rejected("사진 크기 변경됨 · 초기 설정 3 재설정 필요")
         emp = self.empty_rect()
         c = self.cfg
+        wcfg = {"d_mm": c["wafer_diam_mm"], "tol_mm": c["wafer_diam_tol_mm"]} if c["wafer_detect"] else None
         res = find_mod.find_samples(cur, emp, geo.RECT_PPMM, geo.RECT_MARGIN_MM, log=lambda t: self.c.logs.app("샘플 찾기 · " + t, "detail"),
-                                    layout=c["sample_layout"], rows=c["sample_grid_rows"], cols=c["sample_grid_cols"], faint=c["detect_faint"])
+                                    layout=c["sample_layout"], rows=c["sample_grid_rows"], cols=c["sample_grid_cols"], faint=c["detect_faint"], wafer=wcfg)
+        wf = res.get("wafer")
+        if wf is not None:
+            self.c.logs.app("웨이퍼 인식 · 지름 %.1f mm · 잔차 %.1f mm" % (wf["d_mm"], wf["resid_mm"]))
         self._note_shift(res.get("shift"))
         if emp is None and not self.calib.d.get("empty"):
             res["notes"].append("빈 판 사진 없음 · 사진 한 장으로 검출")
         # 빈 판 사진이 있다고 적혀 있는데 못 읽었으면 empty_frame 이 주의 "빈 판 사진 읽기 실패 · 초기 설정 4 재촬영 필요" 를 이미 띄웠다(같은 일을 두 번 알리지 않는다)
         batch = self.cfg["batch_name"]
         self.samples = []
-        for i, s in enumerate(self._view_order(res["samples"]), 1):      # 번호: 문 기준 화면에서 줄마다 왼쪽 → 오른쪽(시작 구석 sample_number_start)
-            self.samples.append({"id": i, "name": "%s-%d" % (batch, i), "plate": s["plate"], "outline": s["outline"], "w": s["w"], "h": s["h"], "area": s["area"],
-                                 "source": s["source"], "weak": s["weak"], "small": False, "pin": list(s["plate"]), "xy": None, "use": True})
+        self.wafer = wf
+        self.spots_edited = False
+        if wf is not None:                                           # 웨이퍼: 조각 샘플 대신 핀 크기 격자의 측정 점(점 하나 = 샘플 dict 하나)
+            self.samples = self._wafer_grid()
+        else:
+            self._grid_sig = None
+            for i, s in enumerate(self._view_order(res["samples"]), 1):      # 번호: 문 기준 화면에서 줄마다 왼쪽 → 오른쪽(시작 구석 sample_number_start)
+                self.samples.append({"id": i, "name": "%s-%d" % (batch, i), "plate": s["plate"], "outline": s["outline"], "w": s["w"], "h": s["h"], "area": s["area"],
+                                     "source": s["source"], "weak": s["weak"], "small": False, "pin": list(s["plate"]), "xy": None, "use": True})
         self._refresh_samples(reset_use=True)
         self.c.runner.reset()                                        # 새 사진 · 새 샘플: 지난 측정 진행 표시는 비운다(파일은 그대로)
         self.find_info = {"t": self.photo["t"], "n": len(self.samples), "notes": res["notes"], "path": res["path"], "ms": int((time.monotonic() - t0) * 1000),
-                          "shift": res.get("shift")}
+                          "shift": res.get("shift"), "wafer": None if wf is None else {"d_mm": wf["d_mm"], "resid_mm": wf["resid_mm"]}}
         if res["notes"]:
             self.c.state.alarm("find", " · ".join(res["notes"]), NOTICE, dismiss=True)
         else:
             self.c.state.clear_alarm("find")
-        self.c.logs.app("샘플 찾기 · %d개 · %s · %d ms" % (len(self.samples), res["path"], self.find_info["ms"]))
+        self.c.logs.app("샘플 찾기 · %d개%s · %s · %d ms" % (len(self.samples), " · 웨이퍼 측정 점" if wf is not None else "", res["path"], self.find_info["ms"]))
         self.publish()
         self.c.gate_inputs_changed()
         return {"n": len(self.samples), "used": sum(1 for s in self.samples if s["use"]), "notes": res["notes"]}
@@ -1114,18 +1128,16 @@ class Prep:
         S = self._size_mm()
         cal = self.calib
         cfg = self.cfg
-        long_axis = 1 if cfg["pin_long_axis"] == "y" else 0
         for s in self.samples:
+            if s.get("spot"):                                              # 측정 점: 핀 자리 = 칸 가운데 그대로(pin_place 안 함) · xy 만 다시
+                s["pin"], s["small"] = list(s["plate"]), False
+                xy = cal.plate_to_stage(s["pin"], S)
+                s["xy"] = None if xy is None else [round(xy[0], 2), round(xy[1], 2)]
+                if reset_use:
+                    s["use"] = True
+                continue
             cx, cy = s["plate"]
-            long_dir = (0.0, 1.0) if long_axis == 1 else (1.0, 0.0)        # 좌표 맞추기 전에는 판 축 = 스테이지 축으로 본다
-            c = cal.plate_to_stage((cx, cy), S)
-            if c is not None:
-                d = [0.0, 0.0]
-                d[long_axis] = 5.0
-                a = cal.stage_to_plate((c[0] - d[0], c[1] - d[1]), S)    # 스테이지에서 핀 긴 쪽 방향이 판 좌표에서 어느 쪽인가
-                b = cal.stage_to_plate((c[0] + d[0], c[1] + d[1]), S)
-                if a is not None and b is not None and (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 > 1e-12:
-                    long_dir = (float(b[0] - a[0]), float(b[1] - a[1]))
+            long_dir = self._long_dir((cx, cy))
             pl = find_mod.pin_place(s["outline"], (cx, cy), long_dir, float(cfg["pin_long_mm"]), float(cfg["pin_short_mm"]), float(cfg["pin_margin_mm"]))
             s["pin"] = [round(float(pl["at"][0]), 2), round(float(pl["at"][1]), 2)]
             s["small"] = not pl["fits"]
@@ -1134,10 +1146,229 @@ class Prep:
             if reset_use:
                 s["use"] = not s["weak"] and not s["small"]                # 확인 필요 · 핀보다 작음은 기본으로 빼 둔다(사람이 다시 넣을 수 있다)
 
+    def _long_dir(self, p):
+        """판 mm 점 p 에서 핀 긴 쪽(pin_long_axis 스테이지 방향)이 판 좌표에서 향하는 방향(단위 벡터 아님). 그 자리 둘레 두 점을 calib.stage_to_plate 로 되돌려 구한다.
+        좌표 맞추기 전에는 판 축 = 스테이지 축으로 본다."""
+        S = self._size_mm()
+        cal = self.calib
+        long_axis = 1 if self.cfg["pin_long_axis"] == "y" else 0
+        long_dir = (0.0, 1.0) if long_axis == 1 else (1.0, 0.0)
+        c = cal.plate_to_stage((float(p[0]), float(p[1])), S)
+        if c is not None:
+            d = [0.0, 0.0]
+            d[long_axis] = 5.0
+            a = cal.stage_to_plate((c[0] - d[0], c[1] - d[1]), S)        # 스테이지에서 핀 긴 쪽 방향이 판 좌표에서 어느 쪽인가
+            b = cal.stage_to_plate((c[0] + d[0], c[1] + d[1]), S)
+            if a is not None and b is not None and (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 > 1e-12:
+                long_dir = (float(b[0] - a[0]), float(b[1] - a[1]))
+        return long_dir
+
     def on_settings(self):
-        """설정이 바뀌었다(핀 크기 · 판 한 변 등): 샘플의 자리 · "핀보다 작음"을 다시 계산한다(사람이 고른 포함/제외는 그대로)."""
+        """설정이 바뀌었다(핀 크기 · 판 한 변 등): 샘플의 자리 · "핀보다 작음"을 다시 계산한다(사람이 고른 포함/제외는 그대로).
+        웨이퍼 측정 점: 격자를 정하는 설정(WAFER_GRID_KEYS)이 바뀌었으면 측정 전이고 사람이 고치지 않았을 때만 자동 격자를 다시 만든다 - 아니면 알림."""
+        if self.wafer is not None and self._grid_sig is not None and self._grid_sig != self._grid_key():
+            if not self.spots_edited and not self.c.runner.items:
+                self.samples = self._wafer_grid()
+                self.c.logs.app("측정 점 다시 만듦 · 설정 바뀜 · %d개" % len(self.samples))
+                self._refresh_samples(reset_use=True)
+                self.c.gate_inputs_changed()
+                self.c.runner.publish()
+            else:
+                self._grid_sig = self._grid_key()                        # 한 번만 알린다
+                self.c.state.alarm("spots", "설정 바뀜 · [자동 채우기]로 다시 만들 수 있음", NOTICE, dismiss=True)
         self._refresh_samples()
         self.publish()
+
+    # ------------------------------------------------------------------
+    # 웨이퍼 측정 점(점 하나 = 샘플 dict 하나 · "spot" 키)
+    # ------------------------------------------------------------------
+    def _grid_key(self):
+        return tuple(self.cfg[k] for k in WAFER_GRID_KEYS)
+
+    def _pin_axes(self):
+        """측정 점의 핀 방향(판 좌표 단위 벡터 u = 긴 쪽 · v = 짧은 쪽). 헤드는 돌지 않으므로 모든 점이 같다 - 웨이퍼 가운데(없으면 판 가운데)에서 구한다."""
+        S = self._size_mm()
+        c = self.wafer["center"] if self.wafer is not None else (S / 2.0, S / 2.0)
+        ux, uy = self._long_dir(c)
+        n = max(1e-12, float(np.hypot(ux, uy)))
+        u = np.array([ux / n, uy / n])
+        return u, np.array([-u[1], u[0]])
+
+    def _pin_rect(self, p, axes=None):
+        """판 mm 점 p 를 가운데로 하는 핀 사각형(pin_long_mm × pin_short_mm) 네 꼭짓점(판 mm)."""
+        u, v = axes or self._pin_axes()
+        hl, hs = float(self.cfg["pin_long_mm"]) / 2.0, float(self.cfg["pin_short_mm"]) / 2.0
+        c = np.asarray(p, float)
+        return [c + a * hl * u + b * hs * v for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
+
+    def _rel(self, p):
+        """웨이퍼 가운데 기준 mm(문 기준 화면에서 +X = 오른쪽 · +Y = 안쪽(화면 위)). 웨이퍼가 없으면 None."""
+        if self.wafer is None:
+            return None
+        a, b = self._vplate(p), self._vplate(self.wafer["center"])
+        return [round(a[0] - b[0], 2), round(b[1] - a[1], 2)]
+
+    def _spot_dict(self, sid, name, p, axes, spot):
+        q = self._pin_rect(p, axes)
+        L, W = float(self.cfg["pin_long_mm"]), float(self.cfg["pin_short_mm"])
+        p = [round(float(p[0]), 2), round(float(p[1]), 2)]
+        return {"id": sid, "name": name, "plate": p, "outline": [[round(float(x), 2), round(float(y), 2)] for x, y in q], "w": L, "h": W, "area": round(L * W, 2),
+                "source": "wafer" if spot["kind"] == "grid" else "manual", "weak": False, "small": False, "pin": list(p), "xy": None, "use": True,
+                "spot": dict(spot, rel=self._rel(p))}
+
+    def _wafer_grid(self):
+        """자동 격자: 간격 = (핀 긴 쪽 + 틈 긴 쪽, 핀 짧은 쪽 + 틈 짧은 쪽) · 가운데 칸 하나가 웨이퍼 가운데 · 핀 사각형 네 꼭짓점이 모두 반지름 (지름/2 − 가장자리 여유) 안이고
+        판 사각형 안인 칸만. 순서 = 문 기준 화면에서 sample_number_start 구석부터 줄마다 방향을 바꾸는 지그재그(id 1 부터). 이름 "<묶음>-r03c05"."""
+        c = self.cfg
+        self._grid_sig = self._grid_key()
+        wf = self.wafer
+        S = self._size_mm()
+        u, v = axes = self._pin_axes()
+        pa = float(c["pin_long_mm"]) + float(c["wafer_gap_long_mm"])
+        pb = float(c["pin_short_mm"]) + float(c["wafer_gap_short_mm"])
+        R = float(wf["d_mm"]) / 2.0 - float(c["wafer_edge_mm"])
+        o = np.asarray(wf["center"], float)
+        cells = []
+        if R > 0:
+            ni, nj = int(R / pa) + 2, int(R / pb) + 2
+            for i in range(-ni, ni + 1):
+                for j in range(-nj, nj + 1):
+                    p = o + i * pa * u + j * pb * v
+                    q = self._pin_rect(p, axes)
+                    if all(float(np.hypot(*(x - o))) <= R + 1e-9 and -1e-9 <= x[0] <= S + 1e-9 and -1e-9 <= x[1] <= S + 1e-9 for x in q):
+                        cells.append((i, j, p))
+        if not cells:
+            return []
+        vo = np.asarray(self._vplate(o))                              # 화면에서 격자 축 방향: 화면 세로에 더 가까운 축이 줄
+        du, dv = np.asarray(self._vplate(o + u)) - vo, np.asarray(self._vplate(o + v)) - vo
+        if abs(du[1]) >= abs(dv[1]):
+            row = lambda i, j: i * (1 if du[1] > 0 else -1)              # noqa: E731
+            col = lambda i, j: j * (1 if dv[0] > 0 else -1)              # noqa: E731
+        else:
+            row = lambda i, j: j * (1 if dv[1] > 0 else -1)              # noqa: E731
+            col = lambda i, j: i * (1 if du[0] > 0 else -1)              # noqa: E731
+        rc = [(row(i, j), col(i, j), p) for i, j, p in cells]
+        r0, c0 = min(t[0] for t in rc), min(t[1] for t in rc)
+        rc = [(r - r0 + 1, k - c0 + 1, p) for r, k, p in rc]
+        rows = sorted({t[0] for t in rc}, reverse=self.cfg["sample_number_start"] == "bottom_left")
+        order = []
+        for n, r in enumerate(rows):                                   # 지그재그: 첫 줄 왼쪽 → 오른쪽, 다음 줄 오른쪽 → 왼쪽 …
+            line = sorted((t for t in rc if t[0] == r), key=lambda t: t[1], reverse=bool(n % 2))
+            order += line
+        batch = str(c["batch_name"])
+        return [self._spot_dict(k, "%s-r%02dc%02d" % (batch, r, cc), p, axes, {"kind": "grid", "r": r, "c": cc})
+                for k, (r, cc, p) in enumerate(order, 1)]
+
+    def _measured(self, sid):
+        """이미 잰(또는 재는 중인) 점인가(sample_rename 규칙과 같다)."""
+        from app.jobs.run import WAIT
+        it = self.c.runner.items.get(int(sid))
+        return it is not None and it["status"] != WAIT
+
+    def _spot_ok(self, p, skip=None):
+        """점 p(판 mm)에 핀 사각형을 둘 수 있는가 - 판 사각형 안 · 다른 점의 핀 사각형과 안 겹침 · 웨이퍼가 있으면 가장자리 여유 안. 아니면 Rejected."""
+        S = self._size_mm()
+        axes = self._pin_axes()
+        q = self._pin_rect(p, axes)
+        if not all(-1e-9 <= x[0] <= S + 1e-9 and -1e-9 <= x[1] <= S + 1e-9 for x in q):
+            raise Rejected("판 사각형 밖")
+        if self.wafer is not None:
+            R = float(self.wafer["d_mm"]) / 2.0 - float(self.cfg["wafer_edge_mm"])
+            o = np.asarray(self.wafer["center"], float)
+            if not all(float(np.hypot(*(x - o))) <= R + 1e-9 for x in q):
+                raise Rejected("웨이퍼 가장자리 여유 밖")
+        for s in self.samples:
+            if skip is not None and s["id"] == skip:
+                continue
+            other = self._pin_rect(s.get("pin") or s["plate"], axes)
+            if _overlap(q, other):
+                raise Rejected("다른 점과 겹침")
+        return axes
+
+    def _spots_changed(self):
+        self.spots_edited = True
+        self._refresh_samples()
+        self.publish()
+        self.c.gate_inputs_changed()
+        self.c.runner.publish()
+
+    def _spot_find(self, id):
+        s = next((q for q in self.samples if str(q["id"]) == str(id)), None)
+        if s is None:
+            raise Rejected("해당 점 없음")
+        return s
+
+    def wafer_fill(self):
+        """[자동 채우기]: 자동 격자로 다시 채운다(사람이 고친 점은 지운다)."""
+        self.c._no_run("자동 채우기")
+        if self.wafer is None:
+            raise Rejected("웨이퍼 인식 필요 · 촬영 · 샘플 검출")
+        if any(self._measured(s["id"]) for s in self.samples):
+            raise Rejected("측정한 점 있음 · 재촬영 뒤 가능")
+        self.samples = self._wafer_grid()
+        self.spots_edited = False
+        self.c.state.clear_alarm("spots")
+        self.c.logs.app("측정 점 자동 채우기 · %d개" % len(self.samples))
+        self._refresh_samples(reset_use=True)
+        self.publish()
+        self.c.gate_inputs_changed()
+        self.c.runner.publish()
+        return {"n": len(self.samples)}
+
+    def spot_add(self, x, y, view=False):
+        """누른 자리(판 mm - view 면 화면 판 mm)를 가운데로 하는 핀 사각형 점 하나를 더한다. id = 최대 + 1 · 이름 "<묶음>-m01" 부터."""
+        self.c._no_run("측정 점 추가")
+        p = self._from_vplate(x, y) if view else (float(x), float(y))
+        axes = self._spot_ok(p)
+        sid = max([int(s["id"]) for s in self.samples] + [0]) + 1
+        nm = [s["spot"].get("m", 0) for s in self.samples if s.get("spot") and s["spot"].get("kind") == "manual"]
+        m = max(nm + [0]) + 1
+        name = "%s-m%02d" % (self.cfg["batch_name"], m)
+        while any(s["name"] == name for s in self.samples):
+            m += 1
+            name = "%s-m%02d" % (self.cfg["batch_name"], m)
+        self.samples.append(self._spot_dict(sid, name, p, axes, {"kind": "manual", "r": None, "c": None, "m": m}))
+        self.c.logs.app("측정 점 추가 · %s · 판 %.1f, %.1f mm" % (name, p[0], p[1]))
+        self._spots_changed()
+        return {"id": sid, "name": name}
+
+    def spot_move(self, id, x, y, view=False):
+        """점을 옮긴다(이름 · id 그대로). 이미 잰 점은 거절."""
+        self.c._no_run("측정 점 옮기기")
+        s = self._spot_find(id)
+        if self._measured(s["id"]):
+            raise Rejected("측정한 점은 수정 불가")
+        p = self._from_vplate(x, y) if view else (float(x), float(y))
+        axes = self._spot_ok(p, skip=s["id"])
+        spot = dict(s.get("spot") or {"kind": "manual", "r": None, "c": None})
+        new = self._spot_dict(s["id"], s["name"], p, axes, spot)
+        new["use"] = s.get("use", True)
+        self.samples[self.samples.index(s)] = new
+        self.c.logs.app("측정 점 옮김 · %s · 판 %.1f, %.1f mm" % (s["name"], p[0], p[1]))
+        self._spots_changed()
+        return {"id": s["id"]}
+
+    def spot_remove(self, id):
+        """점을 지운다(남은 점의 id 는 그대로). 이미 잰 점은 거절."""
+        self.c._no_run("측정 점 지우기")
+        s = self._spot_find(id)
+        if self._measured(s["id"]):
+            raise Rejected("측정한 점은 수정 불가")
+        self.samples.remove(s)
+        self.c.logs.app("측정 점 지움 · %s" % s["name"])
+        self._spots_changed()
+        return {"n": len(self.samples)}
+
+    def spots_clear(self):
+        """점을 전부 지운다."""
+        self.c._no_run("측정 점 지우기")
+        if any(self._measured(s["id"]) for s in self.samples):
+            raise Rejected("측정한 점 있음 · 재촬영 뒤 가능")
+        n = len(self.samples)
+        self.samples = []
+        self.c.logs.app("측정 점 전부 지움 · %d개" % n)
+        self._spots_changed()
+        return {"n": 0}
 
     def sample_rename(self, id, name):
         """샘플 이름 고치기. 파일 이름에 못 쓰는 글자는 거절한다. 이미 잰(또는 재는 중인) 샘플은 못 고친다."""
@@ -1179,8 +1410,12 @@ class Prep:
         except (config_mod.ConfigError, OSError) as e:
             raise Rejected(str(e))
         for s in self.samples:
-            if s["name"] == "%s-%d" % (old, s["id"]) and s["id"] not in self.c.runner.items:
+            if s["id"] in self.c.runner.items:
+                continue
+            if s["name"] == "%s-%d" % (old, s["id"]):
                 s["name"] = "%s-%d" % (name, s["id"])
+            elif s.get("spot") and s["name"].startswith(old + "-") and s["name"][len(old) + 1:] == _spot_tail(s["spot"]):
+                s["name"] = "%s-%s" % (name, _spot_tail(s["spot"]))
         self.c.publish_cfg()
         self.publish()
         self.c.runner.publish()
@@ -1390,10 +1625,40 @@ class Prep:
         floor, why = self.c.safety.z_floor()
         return {"mode": self.cfg["z_floor_mode"], "mm": None if floor is None else round(floor, 3), "why": why}
 
+    def _wafer_view(self):
+        wf = self.wafer
+        if wf is None:
+            return None
+        return {"center": wf["center"], "d_mm": wf["d_mm"], "resid_mm": wf["resid_mm"], "outline": wf["outline"],
+                "edge_r": round(max(0.0, float(wf["d_mm"]) / 2.0 - float(self.cfg["wafer_edge_mm"])), 2),
+                "vcenter": self._vplate(wf["center"]), "voutline": [self._vplate(q) for q in wf["outline"]]}
+
     def publish(self):
+        self.c.state.set("wafer", self._wafer_view())
         self.c.state.set("prep", self.view())
         self.c.state.set("samples", [dict(s, vplate=self._vplate(s["plate"]), vpin=self._vplate(s.get("pin") or s["plate"]),
                                           voutline=[self._vplate(q) for q in s["outline"]]) for s in self.samples])     # v… = 화면(문 기준) 판 mm
+
+
+def _spot_tail(spot):
+    """측정 점 이름의 묶음 뒤 부분: 격자 "r03c05" · 사람이 넣은 점 "m01"."""
+    if spot.get("kind") == "grid":
+        return "r%02dc%02d" % (int(spot["r"]), int(spot["c"]))
+    return "m%02d" % int(spot.get("m") or 0)
+
+
+def _overlap(a, b):
+    """볼록 사각형 두 개(꼭짓점 목록)가 겹치는가(분리축 검사 - 변이 닿기만 한 것은 안 겹침)."""
+    for poly in (a, b):
+        n = len(poly)
+        for i in range(n):
+            e = np.asarray(poly[(i + 1) % n], float) - np.asarray(poly[i], float)
+            ax = np.array([-e[1], e[0]])
+            pa = [float(np.dot(ax, p)) for p in a]
+            pb = [float(np.dot(ax, p)) for p in b]
+            if max(pa) <= min(pb) + 1e-6 or max(pb) <= min(pa) + 1e-6:
+                return False
+    return True
 
 
 def _opposite(side):

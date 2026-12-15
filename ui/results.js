@@ -14,8 +14,9 @@ function buildResults() {
   rs.tbody = h("tbody", {});
   rs.save = busyBtn("이미지 저장", saveResultPng);
   rs.saved = h("span", { class: "small nowrap grow" });
+  rs.wmap = tk(btn("웨이퍼 지도", openWaferMap, "hidden"), "rs.wmap");             // 웨이퍼 측정 기록만
   const mid = h("div", { class: "panel fill", id: "rs-mid" },
-    h("div", { class: "row" }, rs.gtitle = h("h3", { text: "온도별 저항" }), h("span", { class: "sp" }), rs.saved, rs.save),
+    h("div", { class: "row" }, rs.gtitle = h("h3", { text: "온도별 저항" }), h("span", { class: "sp" }), rs.saved, rs.wmap, rs.save),
     h("div", { class: "fill gwrap" }, rs.graph.el),
     h("div", { class: "tscroll rtable" }, h("table", { class: "tb" }, rs.thead = h("thead", {}), rs.tbody)),
     rs.note = h("div", { class: "small" }));
@@ -104,6 +105,7 @@ function spacingCell(sp) {
 function renderRecord() {
   const rec = rs.rec;
   setOff(rs.save, !rec ? "기록 고르기 필요" : !rs.picks.length ? "샘플 고르기 필요" : "");
+  rs.wmap.classList.toggle("hidden", !(rec && rec.wafer && rec.samples.some((x) => x.spot && x.spot.rel)));
   const hold = !!(rec && rec.mode === "hold");                   // 기록 모드: 그래프 저항–시간 · 표는 평균 · ± % · 1분당 변화 · 온도 · 끊긴 읽기
   rs.gtitle.textContent = hold ? "시간별 저항" : "온도별 저항";
   const hsig = hold ? "hold" : "rt";
@@ -176,6 +178,62 @@ async function saveResultPng() {
     const j = await r.json();
     if (j.ok) { rs.saved.textContent = "저장 완료 · " + j.result.path; rs.saved.title = j.result.path; pickRecordKeep(rs.rec.id); } else toast(j.msg || "이미지 저장 실패");
   } catch (e) { toast("이미지 저장 실패"); }
+}
+
+/* ---- [웨이퍼 지도]: 측정 점마다 핀 사각형을 값으로 채운다(가열 전이 온도 · 냉각 전이 온도 · 시작 온도 저항). 색은 옅음 → 진함 한 가지 ·
+   값 없음 = 회색 테두리만. 색 막대 · 축 제목 · 눈금은 그림 밖 · 그림 안에는 글 없음 · 점에 마우스를 올리면 이름과 값 ---- */
+const WMAP_VALS = [["t_heat", "가열 전이 온도", "°C"], ["t_cool", "냉각 전이 온도", "°C"], ["r_start", "시작 온도 저항", "Ω"]];
+const WMAP_LO = [232, 240, 251], WMAP_HI = [11, 58, 117];
+function wmapColor(f) { const c = WMAP_LO.map((a, i) => Math.round(a + (WMAP_HI[i] - a) * f)); return "rgb(" + c.join(",") + ")"; }
+function openWaferMap() {
+  const rec = rs.rec;
+  if (!rec || !rec.wafer) return;
+  const st = { key: "t_heat" };
+  const sel = tk(h("select", { onchange: () => { st.key = sel.value; draw(); } }, ...WMAP_VALS.map(([k, n]) => h("option", { value: k, text: n }))), "rs.wmapVal");
+  const box = h("div", { class: "wmap" });
+  const draw = () => {
+    const [key, label, unit] = WMAP_VALS.find((v) => v[0] === st.key);
+    const W = 560, H = 470, L = 64, T = 12, P = 400, CB = L + P + 28;           // 그림 400 × 400 · 왼쪽 눈금 · 축 제목 · 오른쪽 색 막대
+    const d = Number(rec.wafer.d_mm) || 100, half = Math.ceil(d / 2 / 10) * 10 + 5, sc = P / (2 * half);
+    const X = (x) => L + (x + half) * sc, Y = (y) => T + (half - y) * sc;      // 웨이퍼 기준 mm(+Y 안쪽 = 위)
+    const logv = key === "r_start";
+    const pts = rec.samples.filter((x) => x.spot && x.spot.rel);
+    const val = (x) => { const v = (x.sum || {})[key]; return v == null || !isFinite(v) || (logv && v <= 0) ? null : logv ? Math.log10(v) : v; };
+    const vs = pts.map(val).filter((v) => v != null);
+    let lo = vs.length ? Math.min(...vs) : 0, hi = vs.length ? Math.max(...vs) : 1;
+    if (hi - lo < 1e-9) { lo -= 0.5; hi += 0.5; }
+    const fmt = (v) => (logv ? fmtOhm2(Math.pow(10, v)) : v.toFixed(1) + " " + unit);
+    const pin = rec.wafer.pin_mm || [10, 2], u0 = rec.wafer.long_rel || [1, 0], un = Math.hypot(u0[0], u0[1]) || 1;
+    const u = [u0[0] / un, u0[1] / un], v = [-u[1], u[0]];
+    const svg = svgEl("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, class: "wmap-svg" });
+    svg.append(svgEl("rect", { x: L, y: T, width: P, height: P, fill: "#FFFFFF", stroke: "#D0D4DA", "stroke-width": 1 }));
+    svg.append(svgEl("circle", { cx: X(0), cy: Y(0), r: d / 2 * sc, fill: "none", stroke: "#8A9099", "stroke-width": 1 }));
+    for (const x of pts) {
+      const [cx, cy] = x.spot.rel, a = pin[0] / 2, b = pin[1] / 2, q = val(x);
+      const pp = [[-a, -b], [a, -b], [a, b], [-a, b]].map(([s1, s2]) => X(cx + s1 * u[0] + s2 * v[0]) + "," + Y(cy + s1 * u[1] + s2 * v[1])).join(" ");
+      const poly = svgEl("polygon", { points: pp, fill: q == null ? "none" : wmapColor((q - lo) / (hi - lo)), stroke: q == null ? "#8A9099" : "#1F2329", "stroke-width": q == null ? 1 : 0.5 });
+      tip(poly, { title: x.name, text: label + " · " + (q == null ? "값 없음" + (x.status !== "완료" ? " · " + x.status : "") : fmt(q)) + "\n웨이퍼 X " + cx.toFixed(1) + " · Y " + cy.toFixed(1) + " mm" });
+      svg.append(poly);
+    }
+    for (let t = -Math.floor(half / 25) * 25; t <= half; t += 25) {            // 눈금(그림 밖)
+      svg.append(svgEl("text", { x: X(t), y: T + P + 14, "font-size": 11, "text-anchor": "middle", fill: "#5B6270", text: String(t) }));
+      svg.append(svgEl("text", { x: L - 6, y: Y(t) + 4, "font-size": 11, "text-anchor": "end", fill: "#5B6270", text: String(t) }));
+    }
+    svg.append(svgEl("text", { x: L + P / 2, y: T + P + 32, "font-size": 12, "text-anchor": "middle", fill: "#1F2329", text: "웨이퍼 X(mm)" }));
+    svg.append(svgEl("text", { x: 14, y: T + P / 2, "font-size": 12, "text-anchor": "middle", fill: "#1F2329", transform: "rotate(-90 14 " + (T + P / 2) + ")", text: "웨이퍼 Y(mm)" }));
+    const N = 24, bh = P / N;                                                  // 색 막대: 위 = 큰 값
+    for (let i = 0; i < N; i++) svg.append(svgEl("rect", { x: CB, y: T + i * bh, width: 14, height: bh + 0.5, fill: wmapColor(1 - (i + 0.5) / N) }));
+    svg.append(svgEl("rect", { x: CB, y: T, width: 14, height: P, fill: "none", stroke: "#D0D4DA" }));
+    if (vs.length) {
+      svg.append(svgEl("text", { x: CB + 18, y: T + 10, "font-size": 11, fill: "#1F2329", text: fmt(hi) }));
+      svg.append(svgEl("text", { x: CB + 18, y: T + P, "font-size": 11, fill: "#1F2329", text: fmt(lo) }));
+    }
+    svg.append(svgEl("text", { x: CB, y: T + P + 32, "font-size": 12, fill: "#1F2329", text: label }));
+    const nv = vs.length;
+    setKids(box, svg, h("div", { class: "small", text: "점 " + pts.length + "개 · 값 있음 " + nv + "개 · 회색 테두리 = 값 없음 · 웨이퍼 지름 " + d.toFixed(1) + " mm" }));
+  };
+  openDialog("웨이퍼 지도 · " + fmtDate(rec.started) + " · 묶음 " + rec.batch, h("div", { class: "col" }, h("div", { class: "row" }, small("값"), sel), box), [btn("닫기", closeDialog)]);
+  draw();
 }
 
 TABS.results = { build: buildResults, render: () => {}, show: () => loadResults() };

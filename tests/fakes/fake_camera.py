@@ -12,7 +12,7 @@ import time
 import cv2
 import numpy as np
 
-from tests.fakes.world import World
+from tests.fakes.world import World, disk_outline
 
 HEAD_ID = 10
 BASE_MAX_W = 2040
@@ -66,7 +66,7 @@ class FakeCapture:
         self._bh = max(1, int(round(self._bw * h / w)))
         wd = self.world
         scene = repr((self._bw, self._bh, wd.loaded, wd.size_mm, wd.angle_deg, wd.plate_a, wd.view, wd.keystone,
-                      [(s["px"], s["py"], s["w"], s["h"]) for s in wd.samples] if wd.loaded else None))
+                      [(s["px"], s["py"], s["w"], s["h"], s.get("disk")) for s in wd.samples] if wd.loaded else None))
         hit = _BG_CACHE.get(scene)                                    # 같은 장면의 배경은 한 번만 그린다(그리는 데 0.3 초쯤 든다)
         if hit is None:
             bg = self._background()
@@ -149,12 +149,16 @@ class FakeCapture:
         cv2.polylines(img, [np.rint(sq * 8).astype(np.int32)], True, (120, 122, 126), max(1, self._bw // 900), cv2.LINE_AA, shift=3)
         if wd.loaded:
             for k, sm in enumerate(wd.samples):
-                hw, hh = sm["w"] / 2.0, sm["h"] / 2.0
-                q = [wd.plate_to_stage(sm["px"] + dx, sm["py"] + dy) for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))]
+                if sm.get("disk"):                                                          # 웨이퍼: 판과 밝기가 다른 원판 · 안에는 판의 결이 비쳐 보임(평평한 변 하나)
+                    q = [wd.plate_to_stage(*p) for p in disk_outline(sm)]
+                    tint = np.float32([-34, -30, -24])
+                else:
+                    hw, hh = sm["w"] / 2.0, sm["h"] / 2.0
+                    q = [wd.plate_to_stage(sm["px"] + dx, sm["py"] + dy) for dx, dy in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))]
+                    tint = np.float32([-30 + 3 * (k % 3), -28 + 2 * (k % 4), -22])          # 반투명한 회색 조각: 판의 결이 비치고 조금 어둡다
                 m = np.zeros(img.shape[:2], np.uint8)
                 cv2.fillConvexPoly(m, np.rint(wd.project(q, self._bw, self._bh) * 8).astype(np.int32), 255, lineType=cv2.LINE_AA, shift=3)
                 a_ = (m.astype(np.float32) / 255.0)[:, :, None]
-                tint = np.float32([-30 + 3 * (k % 3), -28 + 2 * (k % 4), -22])              # 반투명한 회색 조각: 판의 결이 비치고 조금 어둡다
                 img = np.clip(img.astype(np.float32) + a_ * tint, 0, 255).astype(np.uint8)
         # 조명 기울기 + 센서 잡음(완전히 평평한 그림에서는 검출의 잡음 추정이 0 이 된다)
         gx = np.linspace(-6, 6, self._bw, dtype=np.float32)[None, :, None]

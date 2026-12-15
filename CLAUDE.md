@@ -374,6 +374,15 @@ firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 �
   **사진 밀림 기록**: 빈 판 정렬이 되면 `find_samples` 의 "shift"(판 mm dx · dy · mm · 회전 °) → `Prep._note_shift` 가 찾을 때마다 로그 "사진 밀림 · 빈 판 사진 대비 X … · Y … mm · … mm · 회전 …°" ·
   `view_shift_warn_mm`(1 mm · 0 = 끔) 넘으면 알림 `view_shift`(주의 · 닫기 가능) "사진 2.6 mm 밀림 · 샘플 좌표 어긋날 수 있음 · 카메라 · 판 확인" + warn 로그 · 아니면 지움 ·
   `find_info.shift`. 좌표는 고치지 않는다(빈 판 사진과 2 분 뒤 사진이 2.5 mm 밀린 일 - 예전엔 detail 로그 한 줄뿐).
+  **4인치 웨이퍼**(`wafer_detect` 켬 · `wafer_diam_mm` 100 · `wafer_diam_tol_mm` 4 · `wafer_edge_mm` 5 · `wafer_gap_long_mm` 2 · `wafer_gap_short_mm` 4):
+  `refdiff.detect_crop` 이 버리는 큰 덩어리만 `wafer_circles`(구멍 메움 → 바깥 윤곽 → 원 최소제곱 · 벗어난 점 빼고 다시 → d 봉우리로 반지름 · 잔차 중앙값 ≤ 지름의 1 % · `ref_edge_k` 안 씀) →
+  `find.pick_wafer`(지름 ± 허용 · 가운데가 판 안 · 원 안 · 테두리 조각은 버림 · 밖 조각은 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시") · 반환 "wafer" · 로그 "웨이퍼 인식 · 지름 · 잔차".
+  빈 판 정렬 실패(사진 한 장)면 인식 안 함 · 큰 덩어리가 있으면 "빈 판 정렬 실패 · 웨이퍼 인식 불가 · 측정 점 직접 배치 가능". 조각 결과는 그대로(켜도 같은 사진이면 같은 조각).
+  **측정 점**(`prep._wafer_grid` · 샘플 dict 와 같은 키 + `spot` {kind grid|manual, r, c, rel [X 오른쪽 · Y 안쪽 mm]}): 간격 = 핀 크기 + 틈 · 가운데 칸 = 웨이퍼 가운데 · 핀 사각형 네 꼭짓점이 반지름 − 여유 안 · 판 안 ·
+  `sample_number_start` 구석부터 지그재그 · 이름 "<묶음>-r03c05" / "<묶음>-m01" · pin_place 안 씀. 명령 `wafer_fill` · `spot_add` · `spot_move` · `spot_remove` · `spots_clear`(측정 중 거절 · 판 밖 · 겹침 · 가장자리 여유 밖 ·
+  측정한 점 거절 · id 는 최대 + 1). 핀 · 틈 설정이 바뀌면 고치지 않은 격자만 다시 만들고 아니면 알림 `spots`. state `wafer` · run.json `wafer`(center · d_mm · pin_mm · long_rel) · 샘플 `spot` ·
+  summary.csv 끝 "웨이퍼 X(mm) · 웨이퍼 Y(mm) · 줄 · 칸"(웨이퍼 측정만). 화면: 자동 측정 판 사진(원 · 여유 원 점선 · 핀 사각형 · 보고 있는 점 이름만 사진 밖 띠) · [측정 점 편집](zoomView) · 측정 결과 [웨이퍼 지도].
+  시험 `tests/test_wafer.py`(가짜 세계 `World.place_wafer`).
   **이동 뒤 사진은 화면이 멈춘 뒤에**(`Prep.settled` 한 함수 - 마커 등록 · 위치 확인 · 촬영 · 빈 판 · 재촬영 · 초점 찾기): `cam_settle_wait_s`(1 s) 기다림 →
   연속 새 프레임 두 장(가로 320 회색)의 평균 차이 ≤ `cam_still_diff` 가 될 때까지 → `cam_still_timeout_s`(8 s) 안에 안 멈추면 거절 "카메라 화면 안정 안 됨".
   초점 찾기는 초점 값을 바꾼 뒤에도 같은 방법(focus_settle_s 기다림 + 화면 멈춤). 까닭: 4080×3060 MJPG(DSHOW) 프레임이 실제보다 늦어 `fresh_frame` 이 두 장만 버리면

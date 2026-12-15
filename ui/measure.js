@@ -103,8 +103,10 @@ function drawPlate() {
   if (!S || !ms.pb.w) return;
   const sz = S.cfg.plate_size_mm, k = sz / ms.pb.w, kids = [], shown = shownId();
   ms.pb.svg.setAttribute("viewBox", "0 0 " + sz + " " + sz);
+  if (S.wafer) kids.push(waferKids(S.wafer, k));
   for (const s of S.samples || []) {
     const row = rowOf(s.id) || { status: s.use ? "대기" : "제외" };
+    if (s.spot) { kids.push(spotKids(s, row, s.id === shown, k)); continue; }
     const st = row.status, pts = s.voutline.map((p) => p.join(",")).join(" ");        // 화면(문 기준) 판 mm
     const now = st === "측정 중";
     const dim = !s.use && !now && s.id !== shown;                  // 진하게 = 체크한 샘플 · 측정 중 · 보고 있는 샘플(기록에 든 샘플이어도 체크를 풀면 흐림)
@@ -125,7 +127,45 @@ function drawPlate() {
     }
     kids.push(box);
   }
+  const sp = (S.samples || []).find((s) => s.spot && s.id === shown);
+  if (sp) kids.push(spotLabel(sp, (rowOf(sp.id) || {}).name || sp.name, sz, k));
   setKids(ms.ov, ...kids);
+}
+
+/* ---- 웨이퍼 · 측정 점(핀 사각형) - 화면(문 기준) 판 mm. 점 안에는 글을 쓰지 않는다(보고 있는 점의 이름만 사진 밖 띠에) ---- */
+function waferKids(w, k) {
+  const g = svgEl("g"), pts = (w.voutline || []).map((p) => p.join(",")).join(" ");
+  g.append(svgEl("polygon", { points: pts, fill: "none", stroke: "#FFFFFF", "stroke-width": 3 * k }));
+  g.append(svgEl("polygon", { points: pts, fill: "none", stroke: "#1F2329", "stroke-width": 1.2 * k }));
+  if (w.edge_r > 0) g.append(svgEl("circle", { cx: w.vcenter[0], cy: w.vcenter[1], r: w.edge_r, fill: "none", stroke: "#1F2329", "stroke-width": 1 * k, "stroke-dasharray": 4 * k + " " + 3 * k }));
+  return g;
+}
+/* 상태: 완료 = 진하게 채움 · 실패 = 빨강 채움 · 측정 중 = 굵은 테두리 + 십자 · 흐림 = 체크 안 함(조각 샘플과 같은 규칙) */
+function spotKids(s, row, shown, k) {
+  const st = row.status, now = st === "측정 중", pts = s.voutline.map((p) => p.join(",")).join(" ");
+  const dim = !s.use && !now && !shown;
+  const fill = st === "완료" ? "#1F2329" : st === "실패" ? "#B42318" : "none";
+  const g = svgEl("g", { opacity: dim ? 0.4 : 1 });
+  g.append(svgEl("polygon", { points: pts, fill: "none", stroke: "#FFFFFF", "stroke-width": (now || shown ? 3.5 : 2.5) * k, "stroke-linejoin": "round" }));
+  g.append(svgEl("polygon", { points: pts, fill, "fill-opacity": fill === "none" ? null : 0.85, stroke: st === "실패" ? "#B42318" : "#1F2329", "stroke-width": (now || shown ? 2 : 1) * k, "stroke-linejoin": "round" }));
+  if (now) {
+    const [cx, cy] = s.vplate, r = 6 * k, d = "M" + (cx - r) + " " + cy + "H" + (cx + r) + "M" + cx + " " + (cy - r) + "V" + (cy + r);
+    g.append(svgEl("path", { d, stroke: "#FFFFFF", "stroke-width": 3 * k, fill: "none" }));
+    g.append(svgEl("path", { d, stroke: "#1F2329", "stroke-width": 1.2 * k, fill: "none" }));
+  }
+  return g;
+}
+/* 보고 있는 점의 이름: 사진 위쪽(점이 아래 절반이면 아래쪽) 바깥 띠에 · 가운데 방향 글을 피해 점이 있는 쪽 끝으로 · 점에서 띠까지 지시선 */
+function spotLabel(s, name, sz, k) {
+  const g = svgEl("g"), [cx] = s.vplate, ys = s.voutline.map((p) => p[1]);
+  const up = s.vplate[1] < sz / 2, left = cx < sz / 2;
+  const edge = up ? Math.min(...ys) : Math.max(...ys);
+  const ty = up ? -4 * k : sz + 12 * k, my = up ? -7 * k : sz + 7 * k;     // 글 밑줄 · 띠 가운데(지시선 끝)
+  const tx = left ? 2 * k : sz - 2 * k, tw = name.length * 6.5 * k;        // 글 폭은 어림(11px 글자)
+  const ex = left ? tx + tw + 3 * k : tx - tw - 3 * k;
+  g.append(svgEl("path", { d: "M" + cx + " " + edge + "V" + (up ? 0 : sz) + "L" + ex + " " + my, stroke: "#8A9099", "stroke-width": 1 * k, fill: "none" }));
+  g.append(svgEl("text", { x: tx, y: ty, "font-size": 11 * k, "font-weight": 700, "text-anchor": left ? "start" : "end", fill: "#1F2329", text: name }));
+  return g;
 }
 
 /* 가열 · 냉각 중 한 줄: 목표 온도 · 열선 상태(속도 제어 - 목표선이 기다리는 중이면 "목표 대기"). 계속 가열이면 열선 상태만. 그 밖에는 "" */
@@ -195,7 +235,8 @@ function renderTable() {
 function renderButtons() {
   const run = R(), n = (S.samples || []).length, used = (S.samples || []).filter((s) => s.use).length;
   const rec = run.state === "stopped" || run.state === "done", rest = run.rest || 0;     // 측정 기록이 있다 · [나머지 측정] 이 잴 수(서버 rest_ids)
-  const sig = [run.state, n > 0, run.pause_after, run.record, used, rest].join("|");
+  const canEdit = !!(P().plate && P().photo && P().photo.rect);      // [측정 점 편집]: 판 사진이 있을 때(측정 중 아님)
+  const sig = [run.state, n > 0, run.pause_after, run.record, used, rest, canEdit].join("|");
   if (sig !== ms.bsig) {
     ms.bsig = sig;
     const b = [];
@@ -206,11 +247,13 @@ function renderButtons() {
       b.push(busyBtn("측정 중지", () => api("run_stop")));
     } else if (!n) {
       ms.find = busyBtn("촬영 · 샘플 검출", () => apiMove("samples_find"), "on"); b.push(ms.find);
+      if (canEdit) b.push(btn("측정 점 편집", openSpotEdit));
     } else {
       /* 기록 없음: [측정 시작 (n개)] = 체크한 샘플 · 새 폴더 / 기록 있음: [나머지 측정 (n개)] = 체크한 샘플 중 완료 아닌 것 · 같은 폴더 · [새로 측정 (m개)] = 체크한 샘플 전부 · 새 폴더 */
       if (rec) { ms.resume = tk(busyBtn("나머지 측정 (" + rest + "개)", () => apiMove("run_resume"), rest > 0 ? "on" : ""), "ms.rest"); b.push(ms.resume); }
       ms.start = tk(busyBtn((rec ? "새로 측정" : "측정 시작") + " (" + used + "개)", () => apiMove("run_start"), rec ? "" : "on"), rec ? "ms.new" : "ms.start"); b.push(ms.start);
       ms.find = busyBtn("재촬영", () => apiMove("samples_find")); b.push(ms.find);
+      if (canEdit) b.push(btn("측정 점 편집", openSpotEdit));
       b.push(tk(btn("조건", openRunCond), "ms.cond"));
     }
     setKids(ms.btns, ...b);
@@ -409,11 +452,129 @@ function renderMeasure() {
   ms.pb.show(pl && ph && ph.rect ? "/api/img/plate.jpg?v=" + ph.id + "-" + pl.t : "");
   const n = (S.samples || []).length, used = (S.samples || []).filter((s) => s.use).length;
   const offWarn = ph && ph.pos_off_mm != null && ph.pos_off_mm > (S.cfg.pos_warn_mm != null ? S.cfg.pos_warn_mm : 2);       // 헤드 위치 차이는 주의 거리(2 mm)를 넘을 때만 붙인다
-  ms.info.textContent = find && ph ? "사진 " + fmtClock(find.t) + " · " + n + "개 중 " + used + "개 측정" + (offWarn ? " · 헤드 위치 차이 " + ph.pos_off_mm.toFixed(1) + " mm" : "") : "";
+  const wf = S.wafer, spots = (S.samples || []).filter((s) => s.spot).length;
+  const wtxt = wf ? "웨이퍼 1장 · 지름 " + wf.d_mm.toFixed(1) + " mm · 측정 점 " + spots + "개" : spots ? "측정 점 " + spots + "개" : "";     // 웨이퍼 · 측정 점 요약(예상 시간은 체크한 점 수로 - 조각 샘플과 같다)
+  ms.info.textContent = find && ph ? (wtxt ? wtxt + " · " : "") + "사진 " + fmtClock(find.t) + " · " + n + "개 중 " + used + "개 측정" + (offWarn ? " · 헤드 위치 차이 " + ph.pos_off_mm.toFixed(1) + " mm" : "") : "";
+  ms.legend.textContent = spots ? "채움 = 완료 · 빨강 = 실패 · 흐림 = 체크 안 함 · 점선 원 = 가장자리 여유" : "✓ 완료 · ✕ 실패 · 흐림 = 체크 안 함 · 점선 = 미확인";
   ms.legend.style.visibility = n ? "" : "hidden";                 // 샘플이 없으면 범례를 숨긴다(자리는 그대로 - 사진이 밀리지 않게)
   if (document.activeElement !== ms.batch) ms.batch.value = S.cfg.batch_name;
   setOff(ms.batch, run.state === "running" ? "측정 중 변경 불가" : "");
   renderButtons(); renderTable(); renderSample(); drawPlate();
+}
+
+/* ---- [측정 점 편집]: 판 사진 크게 보기(zoomView) 위에서 측정 점을 더하고 · 옮기고 · 지운다(웨이퍼가 없어도 직접 배치 가능)
+   빈 곳 누름 → 핀 크기 미리보기 → [추가] · 점 누름 = 고르기 · 끌어 놓으면 옮기기(놓을 때 spot_move) · 회전 · 크기 바꾸기 없음.
+   [자동 채우기] · [전부 지우기] 는 창 안에서 한 번 더 누름(확인). 거절 이유는 창 안 한 줄 */
+function openSpotEdit() {
+  const ph = P().photo, pl = P().plate;
+  if (!ph || !ph.rect || !pl) { toast("사진 없음"); return; }
+  const url = "/api/img/plate.jpg?v=" + ph.id + "-" + pl.t;
+  const st = { sel: null, pick: null, drag: null, msg: "", ask: null, busy: false };
+  const sz = () => S.cfg.plate_size_mm;
+  const toMm = (p) => [p[0] / z.W * sz(), p[1] / z.H * sz()];              // 화면 판 mm
+  const spots = () => (S.samples || []).filter((s) => s.spot);
+  const inPoly = (m, poly) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > m[1]) !== (yj > m[1]) && m[0] < (xj - xi) * (m[1] - yi) / (yj - yi) + xi) c = !c; } return c; };
+  const hit = (m) => spots().find((s) => inPoly(m, s.voutline)) || null;
+  const measured = (id) => { const r = rowOf(id); return !!r && r.status !== "대기"; };
+  /* 미리보기 사각형: 첫 점의 사각형 모양을 옮겨 쓴다(모든 점의 핀 방향이 같다). 점이 없으면 핀 크기 · 방향을 화면 축에 맞춘 사각형 */
+  const rectAt = (m) => {
+    const a = spots()[0];
+    if (a) return a.voutline.map((q) => [q[0] - a.vplate[0] + m[0], q[1] - a.vplate[1] + m[1]]);
+    const L = S.cfg.pin_long_mm / 2, W = S.cfg.pin_short_mm / 2;
+    return [[-L, -W], [L, -W], [L, W], [-L, W]].map((q) => [q[0] + m[0], q[1] + m[1]]);
+  };
+  const say = (t) => { st.msg = t || ""; render(); };
+  const z = zoomView({ src: "plate", empty: "사진 없음",
+    draw: (g, k) => {
+      const f = z.W / sz(), kk = k, kids = [];                            // 사진 픽셀 = 화면 판 mm × f
+      const poly = (pts, o) => svgEl("polygon", Object.assign({ points: pts.map((q) => q[0] * f + "," + q[1] * f).join(" "), fill: "none", "stroke-linejoin": "round" }, o));
+      const w = S.wafer;
+      if (w) {
+        kids.push(poly(w.voutline, { stroke: "#FFFFFF", "stroke-width": 3 * kk }), poly(w.voutline, { stroke: "#1F2329", "stroke-width": 1.2 * kk }));
+        if (w.edge_r > 0) kids.push(svgEl("circle", { cx: w.vcenter[0] * f, cy: w.vcenter[1] * f, r: w.edge_r * f, fill: "none", stroke: "#1F2329", "stroke-width": 1 * kk, "stroke-dasharray": 5 * kk + " " + 4 * kk }));
+      }
+      for (const s of spots()) {
+        const sel = s.id === st.sel, dr = st.drag && st.drag.id === s.id && st.drag.cur;
+        const done = measured(s.id);
+        kids.push(poly(s.voutline, { stroke: "#FFFFFF", "stroke-width": (sel ? 4 : 2.5) * kk }));
+        kids.push(poly(s.voutline, { stroke: "#1F2329", "stroke-width": (sel ? 2 : 1) * kk, fill: done ? "#1F2329" : "none", "fill-opacity": done ? 0.6 : null, opacity: dr ? 0.35 : 1 }));
+        if (dr) kids.push(poly(rectAt(st.drag.cur), { stroke: "#1F2329", "stroke-width": 1.5 * kk, "stroke-dasharray": 4 * kk + " " + 3 * kk }));
+      }
+      if (st.pick) {
+        const q = rectAt(st.pick);
+        kids.push(poly(q, { stroke: "#FFFFFF", "stroke-width": 3.5 * kk }), poly(q, { stroke: "#1F2329", "stroke-width": 1.5 * kk, "stroke-dasharray": 4 * kk + " " + 3 * kk }));
+      }
+      setKids(g, ...kids);
+    },
+    onDown: (p) => {
+      if (st.busy || running()) return false;
+      const m = toMm(p), s = hit(m);
+      st.ask = null; st.msg = "";
+      if (s) {
+        st.sel = s.id; st.pick = null;
+        if (measured(s.id)) { say("측정한 점은 수정 불가"); return false; }
+        st.drag = { id: s.id, off: [s.vplate[0] - m[0], s.vplate[1] - m[1]], cur: null };
+        render(); return true;
+      }
+      st.sel = null; st.pick = m; render(); return false;
+    },
+    onDrag: (p) => { if (!st.drag) return; const m = toMm(p); st.drag.cur = [m[0] + st.drag.off[0], m[1] + st.drag.off[1]]; z.redraw(); },
+    onUp: async () => {
+      const d = st.drag; st.drag = null;
+      const s = d && spots().find((q) => q.id === d.id);
+      if (!d || !d.cur || !s || Math.hypot(d.cur[0] - s.vplate[0], d.cur[1] - s.vplate[1]) < 0.1) { z.redraw(); return; }
+      await call("spot_move", { id: d.id, x: d.cur[0], y: d.cur[1], view: true });
+    } });
+  async function call(name, args, ok) {
+    st.busy = true; render();
+    try {
+      const r = await api(name, args, true);
+      st.msg = r.ok ? (ok || "") : (r.msg || "실패");
+      return r;
+    } finally { st.busy = false; render(); }
+  }
+  const info = h("div", { class: "small" }), selLine = h("div", { class: "small" }), msg = h("div", { class: "why" });
+  const addB = tk(btn("추가", async () => { if (!st.pick) return; const r = await call("spot_add", { x: st.pick[0], y: st.pick[1], view: true }); if (r.ok) { st.pick = null; st.sel = r.result && r.result.id != null ? r.result.id : null; render(); } }, "on"), "spot.add");
+  const delB = tk(btn("지우기", async () => { if (st.sel == null) return; const r = await call("spot_remove", { id: st.sel }); if (r.ok) { st.sel = null; render(); } }), "spot.del");
+  const askBox = h("div", { class: "row" });
+  const fillB = btn("자동 채우기", () => { st.ask = "fill"; st.msg = ""; render(); });
+  const clrB = btn("전부 지우기", () => { st.ask = "clear"; st.msg = ""; render(); });
+  const yes = tk(btn("진행", async () => {
+    const what = st.ask; st.ask = null;
+    const r = what === "fill" ? await call("wafer_fill", {}) : await call("spots_clear", {});
+    if (r.ok) { st.sel = null; st.pick = null; render(); }
+  }, "on"), "spot.yes");
+  const no = tk(btn("취소", () => { st.ask = null; render(); }), "spot.no");
+  const askTxt = h("div", { class: "small" });
+  const side = h("div", { class: "col" }, h("h4", { text: "측정 점" }), info,
+    small("빈 곳 누름 → [추가] · 점 누름 = 선택 · 끌기 = 옮기기"), selLine,
+    h("div", { class: "row" }, addB, delB), h("div", { class: "row" }, fillB, clrB), askTxt, askBox, msg);
+  const render = () => {
+    const run = running(), n = spots().length;
+    if (st.sel != null && !spots().some((s) => s.id === st.sel)) st.sel = null;
+    const w = S.wafer;
+    info.textContent = (w ? "웨이퍼 지름 " + w.d_mm.toFixed(1) + " mm · " : "웨이퍼 없음 · ") + "측정 점 " + n + "개";
+    const s = st.sel != null ? spots().find((q) => q.id === st.sel) : null;
+    selLine.textContent = s ? "선택 · " + ((rowOf(s.id) || {}).name || s.name) + (s.spot.rel ? " · X " + s.spot.rel[0].toFixed(1) + " · Y " + s.spot.rel[1].toFixed(1) + " mm" : "") : st.pick ? "추가할 위치 선택됨" : "선택 없음";
+    const why = run ? "측정 중 사용 불가" : st.busy ? "처리 중" : "";
+    setOff(addB, why || (st.pick ? "" : "사진에서 빈 위치 선택 필요"));
+    setOff(delB, why || (!s ? "점 선택 필요" : measured(s.id) ? "측정한 점은 수정 불가" : ""));
+    setOff(fillB, why || (w ? "" : "웨이퍼 인식 필요 · 촬영 · 샘플 검출"));
+    setOff(clrB, why || (n ? "" : "측정 점 없음"));
+    askTxt.textContent = st.ask === "fill" ? "자동 채우기 · 지금 점 모두 지우고 격자로 다시 만듦" : st.ask === "clear" ? "전부 지우기 · 측정 점 " + n + "개 삭제" : "";
+    setKids(askBox, ...(st.ask ? [yes, no] : []));
+    setOff(yes, why);
+    msg.textContent = st.msg;
+    z.redraw();
+  };
+  const img = new Image();
+  img.onload = () => {
+    openZoomDialog("측정 점 편집", z, side, [btn("닫기", closeDialog)], render);
+    z.set([img.naturalWidth, img.naturalHeight], url, url, 0);
+    render();
+  };
+  img.onerror = () => toast("사진 읽기 실패");
+  img.src = url + vq();
 }
 
 TABS.measure = { build: buildMeasure, render: renderMeasure, show: () => { layoutPlate(); syncPoints(); } };

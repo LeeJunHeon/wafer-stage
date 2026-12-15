@@ -43,6 +43,7 @@ class State:
             "can_pick_folder": False,                                # 폴더 선택 창을 쓸 수 있는가(창으로 실행했을 때만)
             "prep": None,                                            # 초기 설정 단계 상태(app/prep.py view)
             "samples": [],                                           # 찾은 샘플 목록
+            "wafer": None,                                           # 인식한 웨이퍼(판 mm · 화면 vcenter · voutline · 가장자리 여유 원 반지름 edge_r) · 없으면 None
             "run": None,                                             # 측정 진행(app/jobs/run.py view). 점 데이터는 넣지 않는다
             "temptest": None,                                        # 온도 시험 진행 · 결과(app/jobs/temptest.py view). 점 데이터는 넣지 않는다
             "tour": None,                                            # 자동 순회 진행 · 결과(app/jobs/tour.py view)

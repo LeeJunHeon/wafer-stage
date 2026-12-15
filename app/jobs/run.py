@@ -260,6 +260,7 @@ class Runner:
         self.folder = None
         self.cond = {}
         self.batch = ""
+        self.wafer = None                           # 웨이퍼 측정이면 {"center", "d_mm", "pin_mm", "long_rel"} (run.json · summary.csv 웨이퍼 열) · 아니면 None
         self.t0 = None
         self.nas = None
         self.msg = ""
@@ -363,6 +364,7 @@ class Runner:
                 if heater:
                     heat_notices(c, self.cond, "run_interval_s", "측정")
                 self.batch = str(c.cfg["batch_name"])
+                self.wafer = wafer_info(c, used)
                 self.t0 = time.time()
                 lt = time.localtime(self.t0)
                 self.folder = c.cfg.data_path() / time.strftime("%Y-%m-%d", lt) / ("%s_%s" % (time.strftime("%H%M%S", lt), self.batch))
@@ -598,8 +600,11 @@ class Runner:
 
     # ------------------------------------------------------------------
     def _new_item(self, s):
-        return {"id": s["id"], "name": s["name"], "status": WAIT, "reason": "", "notes": [], "plate": list(s["plate"]), "xy": list(s["xy"]),
-                "t0": None, "t1": None, "points": [], "cycles": [], "contact": None, "files": [], "sum": None, "peak": None}
+        it = {"id": s["id"], "name": s["name"], "status": WAIT, "reason": "", "notes": [], "plate": list(s["plate"]), "xy": list(s["xy"]),
+              "t0": None, "t1": None, "points": [], "cycles": [], "contact": None, "files": [], "sum": None, "peak": None}
+        if s.get("spot"):                                           # 웨이퍼 측정 점: 줄 · 칸 · 웨이퍼 가운데 기준 mm(run.json · summary.csv)
+            it["spot"] = dict(s["spot"])
+        return it
 
     def _start_nas(self, keep=False):
         """NAS 복사 스레드를 띄운다. keep = 같은 기록을 이어서 한다: 앞 복사기가 NAS 에 쓴 이름을 이어받아(다시 잰 파일은 같은 이름으로 덮어쓴다)
@@ -1656,7 +1661,7 @@ class Runner:
         return {"batch": self.batch, "started": self.t0, "saved": time.time(), "state": state or self.state, "msg": self.msg, "cond": self.cond, "nas": nas,
                 "resumes": list(getattr(self, "resumes", [])),
                 "samples": [{k: v for k, v in self.items[i].items() if k not in ("points", "_st", "_tl", "_jumps", "_hold", "_hold_miss", "_trip_n")} | {"order": n + 1}
-                            for n, i in enumerate(self.order)]}
+                            for n, i in enumerate(self.order)]} | ({"wafer": self.wafer} if self.wafer else {})     # 웨이퍼 측정만(조각 측정 기록은 예전 그대로)
 
     def _save_json(self, state=None):
         if self.folder is None:
@@ -1672,6 +1677,7 @@ class Runner:
         if self.folder is None:
             return
         tec = config_mod.is_tec(self.cond)                          # 가열 장치 TEC 측정만 끝에 "가열 장치" 열(히트건 측정은 예전 그대로)
+        wafer = self.wafer is not None                              # 웨이퍼 측정만 끝에 웨이퍼 X · Y · 줄 · 칸 열(조각 측정은 예전 그대로)
         try:
             with open(self.folder / "summary.csv", "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f)
@@ -1683,7 +1689,8 @@ class Runner:
                             "가열 흔들림(°C)", "냉각 흔들림(°C)", "가열 흔들림 폭(°C)", "냉각 흔들림 폭(°C)",
                             "가열 흔들림 주기(s)", "냉각 흔들림 주기(s)", "가열 흔들림 진폭(°C)", "냉각 흔들림 진폭(°C)"]
                            + [x[1] for x in HOLD_COLS] + ["읽기 방식", "점 주기(s)", "실제 전압 어긋난 점 수"]
-                           + (["가열 장치"] if tec else []))
+                           + (["가열 장치"] if tec else [])
+                           + (["웨이퍼 X(mm)", "웨이퍼 Y(mm)", "줄", "칸"] if wafer else []))
                 sync = self._sync()
                 mode_txt = "동시" if sync else "순차"                 # 점 주기: 동시 = 샘플의 점 주기 중앙값 · 순차 = 측정 간격
                 for n, i in enumerate(self.order):
@@ -1701,7 +1708,8 @@ class Runner:
                                + [e(((s.get("hold") or {}).get(k))) for k, _name in HOLD_COLS]      # 기록 모드 요약(가열 측정은 빈 칸)
                                + [mode_txt, e((s.get("sync") or {}).get("period_s")) if sync else e(float(self.cond["run_interval_s"])),
                                   int(it.get("volt_bad_n") or 0)]
-                               + (["TEC"] if tec else []))
+                               + (["TEC"] if tec else [])
+                               + (_spot_cols(it.get("spot")) if wafer else []))
         except OSError as e:
             self.c.logs.app("summary.csv 저장 실패 · %s" % e, "error")
 
@@ -1764,6 +1772,26 @@ class Runner:
                 return
             self.c.state.set("run", "gate", [] if self.state == "running" else self.gate())
             self.c.state.set("run", "rest", len(self.rest_ids()))     # [나머지 측정 (n개)] - 체크가 바뀌면 같이(샘플 고르기가 이 길을 지난다)
+
+
+def wafer_info(c, used):
+    """측정 시작 때 웨이퍼 정보(run.json wafer): 웨이퍼를 인식했고 잴 점에 측정 점이 있을 때만 - 가운데 · 지름 · 핀 크기 · 핀 긴 쪽 방향(웨이퍼 기준 좌표 - +X 오른쪽 · +Y 안쪽)."""
+    wf = c.prep.wafer
+    if wf is None or not any(s.get("spot") for s in used):
+        return None
+    u, _v = c.prep._pin_axes()
+    cx, cy = wf["center"]
+    lr = c.prep._rel((cx + float(u[0]), cy + float(u[1])))
+    return {"center": list(wf["center"]), "d_mm": wf["d_mm"], "pin_mm": [float(c.cfg["pin_long_mm"]), float(c.cfg["pin_short_mm"])],
+            "long_rel": None if lr is None else [round(lr[0], 4), round(lr[1], 4)]}
+
+
+def _spot_cols(spot):
+    """summary.csv 웨이퍼 열: 웨이퍼 X · Y(mm) · 줄 · 칸(사람이 넣은 점 · 정보 없음은 빈 칸)."""
+    sp = spot or {}
+    rel = sp.get("rel") or [None, None]
+    f = lambda v: "" if v is None else "%.2f" % float(v)            # noqa: E731
+    return [f(rel[0]), f(rel[1]), "" if sp.get("r") is None else int(sp["r"]), "" if sp.get("c") is None else int(sp["c"])]
 
 
 def _frac_down(t_from, t_to):

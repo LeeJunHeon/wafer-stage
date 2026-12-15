@@ -10,6 +10,7 @@ v2 core/refdiff.py 를 그대로 옮긴 것이다. **실제 사진으로 맞춘 
   align(ref, cur, mask)           → {"M": 2x3 기준→현재, "dx", "dy", "theta_deg", "resid", "ok"}
   diff_d(ref_w, cur, L_px, ...)   → d 영상(채널별 강건 z 의 √Σz², 조명 기울기 제거)
   detect_crop(...)                 → FixedResult(샘플 dict: fixed_detect 와 같은 키 + source)
+  wafer_circles(...)               → 큰 덩어리(웨이퍼 후보)마다 맞춘 원(v3 · 4인치 웨이퍼 - 조각 검출의 값 · 결과는 그대로)
 
 v3 에서는 두 사진 모두 판 영역만 잘라 보정한 사진이다. 정렬이 안 맞아도(잔차 RESID_FAIL 이상) 막지 않는다 - 부르는 쪽(find.py)이
 사진 한 장으로 찾는 방식으로 넘어간다.
@@ -41,6 +42,12 @@ CHG_K = 4.0                   # 정렬 뒤 차이가 잡음(남긴 곳의 강건
 CHG_GROW_PX = 11              # 다른 곳을 이만큼(작업 해상도 px · 타원 지름) 넓혀서 뺀다 - 고역 통과(σ 10)의 번짐
 CHG_MAX_FRAC = 0.5            # 뺄 곳이 이 비율을 넘으면 빼지 않는다(사진이 통째로 다른 경우)
 CHG_ROUNDS = 2                # 빼고 다시 맞추는 횟수
+# 웨이퍼(v3): 조각 검출이 "큰 덩어리"로 세고 버리는 덩어리만 따로 본다(조각 검출의 값 · 결과는 바꾸지 않는다)
+WAFER_RESID_FRAC = 0.01       # 윤곽 점의 원 거리 잔차 중앙값 ≤ 지름 × 이 값(플랫이 있어도 중앙값이라 통과)
+WAFER_OUT_K = 3.0             # 원 맞춤: 잔차가 강건 σ 의 이 배를 넘는 윤곽 점(플랫 · 잡음)은 빼고 다시 맞춘다
+WAFER_OUT_MIN_PX = 1.0        # 그 기준의 하한(작업 해상도 px)
+WAFER_EDGE_WIN_PX = 8.0       # 반지름 다듬기: 맞춘 원 둘레 ± 이 폭(작업 px)에서 차이 d 가 가장 큰 반지름(경계)을 찾는다
+WAFER_MIN_PTS = 20            # 윤곽 점이 이보다 적으면 원을 맞추지 않는다
 
 
 def _hp(gray):
@@ -186,8 +193,9 @@ def cut_thin(m, L_work, k):
     return cv2.bitwise_and(cv2.dilate(op, se), m)
 
 
-def _components(mask, d, exp_area, cfg, L_work=60.0):
-    """모양 필터를 통과한 후보와 칩 크기 범위 밖 큰 덩어리 수. 후보 dict 는 fixed_detect.components 와 같은 키."""
+def _components(mask, d, exp_area, cfg, L_work=60.0, bigs=None):
+    """모양 필터를 통과한 후보와 칩 크기 범위 밖 큰 덩어리 수. 후보 dict 는 fixed_detect.components 와 같은 키.
+    bigs(목록)를 주면 큰 덩어리마다 {"x", "y", "m"(그 덩어리 마스크 0/255), "area"} 를 담는다(웨이퍼 후보 - 결과는 그대로)."""
     ko, kc = int(cfg["ref_open"]), int(cfg["ref_close"])
     m = mask
     if str(cfg.get("ref_order", "close_first")) == "close_first":
@@ -206,6 +214,9 @@ def _components(mask, d, exp_area, cfg, L_work=60.0):
         area = float(stats[i, cv2.CC_STAT_AREA])
         if area > hi * exp_area:
             big += 1
+            if bigs is not None:
+                bx, by, bw, bh = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+                bigs.append({"x": bx, "y": by, "m": (lab[by:by + bh, bx:bx + bw] == i).astype(np.uint8) * 255, "area": area})
             continue
         if area < lo * exp_area:
             continue
@@ -368,7 +379,8 @@ def detect_crop(crop, ref_crop, valid, mm_px, params, area_poly=None, log=print)
     t_d = time.perf_counter() - t0
     exp_area = 0.35 * Lw_real * Lw_real
     mask = (d > float(cfg["ref_seed"])).astype(np.uint8) * 255
-    cands, big = _components(mask, d, exp_area, cfg, Lw_real)
+    bigs = [] if cfg.get("wafer_on") else None
+    cands, big = _components(mask, d, exp_area, cfg, Lw_real, bigs)
     good, n_edge = drop_near_edge([c for c in cands if c["ok"]], vs, cfg, Lw_real)
     if cfg.get("ref_faint_on", True):                               # 약한 칩 재탐색(끄면 잡음 수준 얼룩을 올리지 않는다 - 차이 세기 2.6 얼룩이 샘플로 나온 일)
         soft = cv2.GaussianBlur(d, (0, 0), 2.0)
@@ -435,5 +447,98 @@ def detect_crop(crop, ref_crop, valid, mm_px, params, area_poly=None, log=print)
                 "grid": None if grid is None else {"inliers": grid["n_inl"], "n_good": len(allc), "spacing_px": round(grid["spacing"] / s, 1),
                                                     "uv": [(grid["u"] / s).tolist(), (grid["v"] / s).tolist()]},
                 "time_ms": {"diff": round(t_d * 1000.0, 1)}, "path": "ref"}
+    if bigs is not None:
+        res.diag["wafer"] = wafer_circles(bigs, d, s, mm_px, cfg)        # 큰 덩어리마다 원(crop 원해상도 px) - 고르기는 부르는 쪽(find.py)
     log("출처      : 검출 %d · 보완 %d · 예측 %d · 시간 %.0f ms (차이 %.0f)" % (cnt["detected"], cnt["local"], cnt["predicted"], res.detect_ms, t_d * 1000.0))
     return res
+
+
+def _circle_lsq(pts):
+    """윤곽 점 최소제곱 원(x² + y² + Dx + Ey + F = 0). 반환 (cx, cy, r) | None."""
+    x, y = pts[:, 0], pts[:, 1]
+    A = np.column_stack([x, y, np.ones_like(x)])
+    sol, *_ = np.linalg.lstsq(A, -(x * x + y * y), rcond=None)
+    cx, cy = -sol[0] / 2.0, -sol[1] / 2.0
+    r2 = cx * cx + cy * cy - sol[2]
+    if not np.isfinite(r2) or r2 <= 0:
+        return None
+    return float(cx), float(cy), float(math.sqrt(r2))
+
+
+def fit_circle(pts):
+    """원 맞춤: 전체로 한 번 → 원에서 크게 벗어난 점(잔차 > max(WAFER_OUT_K × 강건 σ, WAFER_OUT_MIN_PX) - 플랫 · 잡음)을 빼고 다시(두 번).
+    반환 {"cx", "cy", "r", "resid_med"(모든 윤곽 점의 |원 거리 잔차| 중앙값), "n", "used"} | None. 단위 = 입력 단위."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+    if len(pts) < 3:
+        return None
+    c = _circle_lsq(pts)
+    if c is None:
+        return None
+    keep = np.ones(len(pts), bool)
+    for _ in range(2):
+        r = np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1]) - c[2]
+        sig = 1.4826 * float(np.median(np.abs(r - np.median(r))))
+        k = np.abs(r - float(np.median(r))) <= max(WAFER_OUT_K * sig, WAFER_OUT_MIN_PX)
+        if k.sum() < max(3, len(pts) // 2):
+            break
+        c2 = _circle_lsq(pts[k])
+        if c2 is None:
+            break
+        c, keep = c2, k
+    r = np.abs(np.hypot(pts[:, 0] - c[0], pts[:, 1] - c[1]) - c[2])
+    return {"cx": c[0], "cy": c[1], "r": c[2], "resid_med": float(np.median(r)), "n": int(len(pts)), "used": int(keep.sum())}
+
+
+def _edge_radius(d, cx, cy, r0):
+    """반지름 다듬기: 차이 d 는 경계 안팎으로 번지고 경계에서 가장 크다(가운데 · 바깥은 완만한 성분을 빼서 0 에 가깝다).
+    덩어리 마스크의 바깥 윤곽은 번진 만큼 밖에 있어 지름이 커 보인다 → 맞춘 원 둘레 ± WAFER_EDGE_WIN_PX 의 화소를 반지름 0.25 px 칸으로 모아 평균 d 가 가장 큰 반지름."""
+    H, W = d.shape[:2]
+    win = WAFER_EDGE_WIN_PX
+    x0, x1 = max(0, int(cx - r0 - win - 1)), min(W, int(cx + r0 + win + 2))
+    y0, y1 = max(0, int(cy - r0 - win - 1)), min(H, int(cy + r0 + win + 2))
+    if x1 <= x0 or y1 <= y0:
+        return r0
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    rho = np.hypot(xx - cx, yy - cy)
+    sel = np.abs(rho - r0) <= win
+    if sel.sum() < 50:
+        return r0
+    bins = np.round((rho[sel] - (r0 - win)) / 0.25).astype(np.int64)
+    n = int(bins.max()) + 1
+    sums = np.bincount(bins, weights=d[y0:y1, x0:x1][sel].astype(np.float64), minlength=n)
+    cnt = np.bincount(bins, minlength=n)
+    prof = np.where(cnt > 0, sums / np.maximum(cnt, 1), 0.0)
+    prof = np.convolve(prof, np.ones(5) / 5.0, mode="same")          # 0.25 px 칸 5개(1.25 px) 평균
+    return float(r0 - win + 0.25 * int(np.argmax(prof)))
+
+
+def wafer_circles(bigs, d, s, mm_px, cfg):
+    """큰 덩어리마다: 구멍 메우기(연마 웨이퍼는 천장 · 조명이 비쳐 안쪽 일부가 판처럼 보인다) → 바깥 윤곽 → 원 맞춤(fit_circle) → 반지름 다듬기(_edge_radius).
+    사진은 판 mm 로 보정된 것이라 타원이 아니라 원으로 맞춘다. 통과 = 지름이 wafer_d_mm ± wafer_tol_mm 이고 잔차 중앙값 ≤ 지름 × WAFER_RESID_FRAC
+    (원 가운데가 판 사각형 안인지는 부르는 쪽이 본다). 반환 [{"cx", "cy"(crop 원해상도 px), "r_px", "d_mm", "resid_mm", "area_mm2", "ok", "why"}] - 넓은 것부터."""
+    out = []
+    k = float(mm_px) / max(float(s), 1e-9)                           # 작업 px → mm
+    D, tol = float(cfg.get("wafer_d_mm", 100.0)), float(cfg.get("wafer_tol_mm", 4.0))
+    for b in bigs:
+        m = _fill_holes(b["m"])
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cs:
+            continue
+        cnt = max(cs, key=cv2.contourArea)
+        pts = cnt.reshape(-1, 2).astype(np.float64) + [b["x"], b["y"]]
+        if len(pts) < WAFER_MIN_PTS:
+            continue
+        f = fit_circle(pts)
+        if f is None:
+            continue
+        r = _edge_radius(d, f["cx"], f["cy"], f["r"] + 0.5)          # +0.5: 윤곽 점은 경계 화소의 가운데
+        d_mm, resid_mm = 2.0 * r * k, f["resid_med"] * k
+        why = []
+        if abs(d_mm - D) > tol:
+            why.append("지름 %.1f mm" % d_mm)
+        if resid_mm > WAFER_RESID_FRAC * d_mm:
+            why.append("잔차 %.2f mm" % resid_mm)
+        out.append({"cx": f["cx"] / s, "cy": f["cy"] / s, "r_px": r / s, "d_mm": round(d_mm, 2), "resid_mm": round(resid_mm, 3),
+                    "area_mm2": round(float(b["area"]) * k * k, 1), "ok": not why, "why": " · ".join(why)})
+    out.sort(key=lambda c: -c["area_mm2"])
+    return out

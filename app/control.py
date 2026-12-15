@@ -3059,6 +3059,8 @@ COMMANDS = {
     "focus_find": "prep.focus_find", "focus_nudge": "prep.focus_nudge", "focus_apply": "prep.focus_apply",
     "cooler_only": "prep.cooler_only", "cooler_save": "prep.cooler_save", "cooler_cell": "prep.cooler_cell",
     "sample_rename": "prep.sample_rename", "batch_set": "prep.batch_set",
+    # 웨이퍼 측정 점(app/prep.py - 점 하나 = 샘플 하나)
+    "wafer_fill": "prep.wafer_fill", "spot_add": "prep.spot_add", "spot_move": "prep.spot_move", "spot_remove": "prep.spot_remove", "spots_clear": "prep.spots_clear",
     # 측정(app/jobs/run.py)
     "run_start": "runner.start", "run_resume": "runner.resume", "run_one": "runner.run_one", "run_stop": "runner.stop", "run_skip": "runner.skip",
     "run_pause_after": "runner.set_pause_after", "run_requeue": "runner.requeue",

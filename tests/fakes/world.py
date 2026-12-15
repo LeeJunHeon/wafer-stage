@@ -38,6 +38,29 @@ def default_samples():
     return out
 
 
+def wafer_sample(px=78.0, py=76.0, d=100.0, flat_mm=32.5):
+    """4인치 원형 웨이퍼 하나(판 좌표 가운데 px · py · 지름 d mm · 판 +y 쪽에 길이 flat_mm 의 평평한 변). 샘플 목록에 그대로 넣는다(disk True).
+    저항 · 전이 · 두께는 조각 샘플과 같은 모양이라 가짜 K2450 · 열 모델이 그대로 쓴다. 기본 세계에는 없다(World.place_wafer 로 넣는다)."""
+    r = d / 2.0
+    sag = r - math.sqrt(max(0.0, r * r - (flat_mm / 2.0) ** 2))
+    return {"px": px, "py": py, "w": d, "h": d, "disk": True, "d": d, "flat_y": r - sag,     # 가운데에서 flat_y 넘게 판 +y 쪽은 잘림
+            "thick": 0.6, "r_hi": 4.0e5, "r_lo": 3.0e2, "t_up": 67.0, "t_down": 59.0, "lag4": 0.0}
+
+
+def disk_outline(s, n=180):
+    """웨이퍼 윤곽(판 좌표 점들 · 볼록 - 평평한 변은 곧은 줄)."""
+    r, fy = s["d"] / 2.0, s["flat_y"]
+    out = []
+    for k in range(n):
+        a = 2.0 * math.pi * k / n
+        x, y = r * math.cos(a), r * math.sin(a)
+        if y > fy:
+            y = fy
+            x = max(-math.sqrt(r * r - fy * fy), min(math.sqrt(r * r - fy * fy), x))
+        out.append((s["px"] + x, s["py"] + y))
+    return out
+
+
 class World:
     def __init__(self):
         self.size_mm = SIZE_MM
@@ -122,6 +145,10 @@ class World:
             return None
         px, py = self.stage_to_plate(x, y)
         for i, s in enumerate(self.samples):
+            if s.get("disk"):
+                if math.hypot(px - s["px"], py - s["py"]) <= s["d"] / 2.0 and py - s["py"] <= s["flat_y"]:
+                    return i
+                continue
             if abs(px - s["px"]) <= s["w"] / 2.0 and abs(py - s["py"]) <= s["h"] / 2.0:
                 return i
         return None
@@ -150,6 +177,11 @@ class World:
         if self.on_plate(x, y) and z >= self.plate_z - 1e-9:
             return 4, None, True
         return 0, None, False
+
+    def place_wafer(self, **kw):
+        """시험: 판 위를 4인치 웨이퍼 한 장으로 바꾼다(조각 샘플은 치움 · wafer_sample 의 인자 그대로)."""
+        self.samples = [wafer_sample(**kw)]
+        self.version += 1
 
     def set_loaded(self, on):
         self.loaded = bool(on)

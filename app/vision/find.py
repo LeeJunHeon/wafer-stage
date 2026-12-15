@@ -12,6 +12,9 @@
 - 판 사각형 밖(가운데가 0 ~ 한 변 밖)의 샘플은 어떤 배치에서도 내지 않는다.
 - 출력(샘플마다, 판 mm): 가운데 · 윤곽 · 가로 세로 · 넓이 · 약함 여부. 순서는 사진에서 윗줄부터 왼쪽 → 오른쪽.
 - 핀 놓을 자리(pin_place): 윤곽 안에서 핀 사각형이 가장 넉넉히 들어가는 자리(같으면 가운데에 가까운 곳 - 삼각형 · 사다리꼴은 넓은 쪽으로).
+- 웨이퍼(wafer=켬 · v3): 빈 판 비교에서 조각 검출이 "큰 덩어리"로 버리는 덩어리만 원으로 맞춘다(refdiff.wafer_circles - 조각 검출의 값 · 결과는 그대로).
+  지름 · 잔차가 맞고 원 가운데가 판 사각형 안이면 웨이퍼 하나 → 반환 "wafer" · 조각 후보는 내지 않는다(원 안 · 둘레 = 반사 · 먼지 / 원 밖 = 알림 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시").
+  빈 판 정렬이 실패해 사진 한 장으로 찾으면 웨이퍼는 보지 않는다(큰 차이 덩어리가 보이면 알림 "빈 판 정렬 실패 · 웨이퍼 인식 불가 · 측정 점 직접 배치 가능").
 """
 
 import time
@@ -24,6 +27,11 @@ from app.vision import fixed_detect, refdiff
 PARAMS = {"fixed": {}}                              # v2 기본값 그대로(fixed_detect.DEFAULTS)
 GAIN_MAX = 4.0                                      # 밝기 맞추기 배율 한도(1/4 ~ 4 배)
 ROW_K = 0.6                                        # 줄 묶기: 가운데 y 가 샘플 긴 변의 이 배 안이면 같은 줄
+WAFER_RIM_MM = 3.0                                 # 웨이퍼 원 둘레(반지름 + 이 값) 안의 조각 후보는 반사 · 먼지로 버린다
+WAFER_OUTLINE_N = 120                              # 반환하는 원 둘레 점 수
+BIG_PPMM = 1.0                                     # 정렬 실패 때 큰 차이 덩어리 확인: 이 배율(px/mm)로 줄여서 본다
+BIG_Z = 6.0                                        # 그때 차이 기준(채널 강건 z 의 √Σz²)
+BIG_FRAC = 0.25                                    # 덩어리 넓이가 웨이퍼 넓이의 이 비율 이상이면 "웨이퍼일 수 있음"
 
 
 def _quiet(*_a, **_k):
@@ -40,13 +48,17 @@ def layout_params(layout="free", rows=3, cols=5, faint=False):
     return p
 
 
-def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=3, cols=5, faint=False):
+def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=3, cols=5, faint=False, wafer=None):
     """cur · empty = 보정한 판 사진(BGR, 같은 크기, 새겨진 사각형 바깥을 margin_mm 만큼 더 담은 것). empty 는 None 이어도 된다.
+    wafer = None(웨이퍼 안 봄) | {"d_mm", "tol_mm"}(웨이퍼 인식 켬).
     반환 {"samples": [...], "notes": [주의 문구], "path": "빈 판 비교" | "사진 한 장", "ms": 걸린 시간,
-    "shift": 빈 판 사진 대비 밀림 {"dx", "dy", "mm"(판 mm), "rot"(°)} | None(정렬 안 됨)}. 샘플 좌표는 판 mm(사각형 꼭짓점 A = 0, 0)."""
+    "shift": 빈 판 사진 대비 밀림 {"dx", "dy", "mm"(판 mm), "rot"(°)} | None(정렬 안 됨),
+    "wafer": {"center": [x, y] 판 mm, "d_mm", "resid_mm", "outline": 원 둘레 점(판 mm)} | None}. 샘플 좌표는 판 mm(사각형 꼭짓점 A = 0, 0)."""
     t0 = time.perf_counter()
     lg = log or _quiet
     params = layout_params(layout, rows, cols, faint)
+    if wafer:
+        params["fixed"].update({"wafer_on": True, "wafer_d_mm": float(wafer["d_mm"]), "wafer_tol_mm": float(wafer["tol_mm"])})
     mm_px = 1.0 / float(ppmm)
     H, W = cur.shape[:2]
     m = int(round(float(margin_mm) * ppmm))
@@ -76,6 +88,9 @@ def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=
                                                      "%.0f" % float(np.hypot(a.get("dx") or 0.0, a.get("dy") or 0.0)) if "dx" in a else "—")
             notes.append("빈 판 사진 불일치 · 사진 한 장으로 검출 · 오검출 주의 · %s" % why)
             lg("빈 판 사진 정렬 실패 · %s · %s" % (a.get("msg", ""), why))
+            if wafer and big_blob(cur, empty, valid, ppmm, float(wafer["d_mm"])):
+                notes.append("빈 판 정렬 실패 · 웨이퍼 인식 불가 · 측정 점 직접 배치 가능")
+                lg("빈 판 정렬 실패 · 큰 차이 덩어리 있음 · 웨이퍼 인식 안 함")
     if res is None:
         res = fixed_detect.detect(cur, params, mm_px, valid, None, area, lg)
     L = float(res.diag.get("chip_long_px") or (fixed_detect.DEFAULTS["chip_mm"] * ppmm)) * mm_px       # 샘플 긴 변(mm)
@@ -100,9 +115,69 @@ def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=
     out = order_rows(out, L)
     if outside:
         lg("판 밖 후보 %d개 제외" % outside)
+    wf = None
+    if wafer and path == "빈 판 비교":
+        wf = pick_wafer(res.diag.get("wafer") or [], mm_px, margin_mm, size_x, size_y, lg)
+    if wf is not None:
+        r = wf["d_mm"] / 2.0
+        far = [s for s in out if float(np.hypot(s["plate"][0] - wf["center"][0], s["plate"][1] - wf["center"][1])) > r + WAFER_RIM_MM]
+        if len(out) > len(far):
+            lg("웨이퍼 안 · 둘레 조각 후보 %d개 버림(반사 · 먼지)" % (len(out) - len(far)))
+        if far:
+            notes.append("웨이퍼 · 조각 같이 놓임 · 조각 %d개 무시" % len(far))
+            lg("웨이퍼 밖 조각 후보 %d개 무시 · 섞어 재기 미지원" % len(far))
+        out = []
     if any(s["weak"] for s in out):
         notes.append("미확인 샘플 %d개 · 확인 필요" % sum(1 for s in out if s["weak"]))
-    return {"samples": out, "notes": notes, "path": path, "ms": round((time.perf_counter() - t0) * 1000.0), "shift": shift}
+    return {"samples": out, "notes": notes, "path": path, "ms": round((time.perf_counter() - t0) * 1000.0), "shift": shift, "wafer": wf}
+
+
+def pick_wafer(cands, mm_px, margin_mm, size_x, size_y, log=_quiet):
+    """웨이퍼 후보(refdiff.wafer_circles - crop px) 중 통과(지름 · 잔차)하고 원 가운데가 판 사각형 안인 가장 넓은 것 → 판 mm 웨이퍼 dict | None.
+    감지 영역 경계 근처 버림(ref_edge_k)은 웨이퍼에 쓰지 않는다. 로그 "웨이퍼 인식 · 지름 99.7 mm · 잔차 0.2 mm" · 통과 못 한 후보는 까닭 한 줄."""
+    for c in cands:
+        cx, cy = float(c["cx"]) * mm_px - margin_mm, float(c["cy"]) * mm_px - margin_mm
+        why = c.get("why") or ""
+        if c.get("ok") and not (0.0 <= cx <= size_x and 0.0 <= cy <= size_y):
+            why = "가운데가 판 사각형 밖"
+        if not c.get("ok") or why:
+            log("웨이퍼 후보 제외 · 넓이 %.0f mm² · %s" % (float(c.get("area_mm2") or 0.0), why))
+            continue
+        r = float(c["d_mm"]) / 2.0
+        th = np.linspace(0.0, 2.0 * np.pi, WAFER_OUTLINE_N, endpoint=False)
+        wf = {"center": [round(cx, 2), round(cy, 2)], "d_mm": round(float(c["d_mm"]), 2), "resid_mm": round(float(c["resid_mm"]), 3),
+              "outline": [[round(cx + r * float(np.cos(t)), 2), round(cy + r * float(np.sin(t)), 2)] for t in th]}
+        log("웨이퍼 인식 · 지름 %.1f mm · 잔차 %.1f mm" % (wf["d_mm"], wf["resid_mm"]))
+        return wf
+    return None
+
+
+def big_blob(cur, empty, valid, ppmm, wafer_d_mm):
+    """빈 판 정렬이 실패했을 때: 정렬 없이 두 사진(밝기 맞춤 뒤) 차이에 웨이퍼만 한 덩어리가 있는가(알림용 - 좌표에 쓰지 않는다).
+    BIG_PPMM 로 줄여 Lab 채널별 강건 z 의 √Σz² > BIG_Z → 열기 → 가장 큰 연결요소 넓이 ≥ 웨이퍼 넓이 × BIG_FRAC."""
+    try:
+        f = BIG_PPMM / float(ppmm)
+        ref, _b = match_light(empty, cur, valid)
+        a = cv2.resize(ref, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        b = cv2.resize(cur, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
+        v = cv2.resize(valid, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        diff = cv2.cvtColor(b, cv2.COLOR_BGR2LAB).astype(np.float32) - cv2.cvtColor(a, cv2.COLOR_BGR2LAB).astype(np.float32)
+        d2 = np.zeros(v.shape, np.float32)
+        for ch in range(3):
+            x = diff[:, :, ch]
+            sel = x[v]
+            med = float(np.median(sel))
+            sd = max(1.0, 1.4826 * float(np.median(np.abs(sel - med))))
+            d2 += ((x - med) / sd) ** 2
+        m = ((np.sqrt(d2) > BIG_Z) & v).astype(np.uint8)
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, _lab, stats, _c = cv2.connectedComponentsWithStats(m, 8)
+        if n <= 1:
+            return False
+        area_mm2 = float(stats[1:, cv2.CC_STAT_AREA].max()) / (BIG_PPMM * BIG_PPMM)
+        return area_mm2 >= BIG_FRAC * np.pi * (wafer_d_mm / 2.0) ** 2
+    except cv2.error:
+        return False
 
 
 def match_light(ref, cur, valid):

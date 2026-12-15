@@ -374,3 +374,4 @@ table.tb.tt-tune tr.sel td { font-weight: 700; }                         /* 히�
 .row.top { align-items: flex-start; }
 .three { display: flex; flex-wrap: wrap; gap: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .three > .grp { flex: 1 1 240px; }
+.wmap-svg { display: block; flex: none; }                                    /* 측정 결과 [웨이퍼 지도] - 그림 560 × 470 고정 */

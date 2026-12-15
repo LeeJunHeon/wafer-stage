@@ -91,7 +91,7 @@ def test_defaults_and_problems():
     assert d["tec_linx_port"] == "COM4" and d["tec_linx_pin"] == 12 and d["tec_linx_heat_high"] is True
     assert d["tec_precool_pct"] == 15
     assert not config_mod.is_tec(d) and config_mod.is_tec(dict(d, heat_source="tec"))
-    v = dict(d, heat_source="tec", stage_port="COM4")
+    v = dict(d, heat_source="tec", tec_polarity_mode="linx", stage_port="COM4")
     assert any("극성 보드 포트" in p for p in config_mod.tec_problems(v))
     v = dict(d, heat_source="tec", tec_cut_relay=int(d["heater_fan_relay"]))
     assert any("겹침" in p for p in config_mod.tec_problems(v))

@@ -137,13 +137,15 @@ def load_record(data_dir, rec_id):
         pts = sample_points(folder, s)
         a = {"hold": (s.get("sum") or {}).get("hold")} if hold else analysis.analyze(pts)     # 기록 모드: 측정 때 낸 저항–시간 요약(run.json)
         rows.append({"id": s.get("id"), "name": s.get("name"), "order": s.get("order"), "status": s.get("status"), "reason": s.get("reason", ""), "notes": s.get("notes") or [],
-                     "n": len(pts), "cycles": len(s.get("cycles") or []), "sum": a, "files": s.get("files") or [], "moved": s.get("moved") or []})
+                     "n": len(pts), "cycles": len(s.get("cycles") or []), "sum": a, "files": s.get("files") or [], "moved": s.get("moved") or [],
+                     "spot": s.get("spot")})                                                       # 웨이퍼 측정 점(줄 · 칸 · 웨이퍼 기준 mm) - 웨이퍼 지도
+
     names = sorted(p.name for p in folder.iterdir() if p.is_file())
     for d in sorted(p for p in folder.iterdir() if p.is_dir() and p.name.startswith("이전_")):      # 다시 재기 전의 파일을 옮겨 둔 폴더
         names.append("%s\\ · 예전 파일 %d개" % (d.name, sum(1 for x in d.iterdir() if x.is_file())))
     return {"id": rec_id, "folder": str(folder), "started": m.get("started"), "batch": m.get("batch", ""), "state": m.get("state", ""), "cond": m.get("cond") or {},
             "mode": "hold" if hold else "rt",
-            "nas": m.get("nas"), "samples": rows, "files": names}
+            "nas": m.get("nas"), "samples": rows, "files": names, "wafer": m.get("wafer")}
 
 
 def load_points(data_dir, rec_id, sample_id):
