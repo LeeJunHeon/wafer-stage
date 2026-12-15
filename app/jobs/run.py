@@ -244,7 +244,7 @@ class Runner:
 
     def __init__(self, ctrl):
         self.c = ctrl
-        self.heater = RelayHeater(ctrl)                             # 시작 · 재개 때 가열 장치(heat_source)에 맞게 다시 만든다(make_heater)
+        self.heater = RelayHeater(ctrl)                             # 시작 · 재개 때 가열 장치(heat_source)가 바뀌었으면 바꾼다(make_heater)
         self._lock = threading.RLock()
         self._th = None
         self._busy = False                          # 측정 스레드가 도는 중(active)
@@ -357,7 +357,7 @@ class Runner:
             try:
                 self._how = (kind, "지금 설정")                      # 로그 "측정 시작" 줄: 누른 버튼 · 조건 출처
                 self.cond = config_mod.heat_cd({k: c.cfg[k] for k in COND_KEYS})     # TEC 면 TEC 표 · 모델을 heat_curve · heat_model_* 이름으로
-                self.heater = make_heater(c)
+                self.heater = make_heater(c, self.heater)
                 if heater and c.stage.heat_capable and not tec:
                     c.heater_method_restore()                       # 설정의 열선 출력 방식으로(맞추기 · 수동이 바꿨을 수 있다)
                 if heater:
@@ -448,7 +448,7 @@ class Runner:
             raise Rejected(bad[0])
         c.k2450_begin_run()
         try:
-            self.heater = make_heater(c)
+            self.heater = make_heater(c, self.heater)
             self._how = (kind, "기록의 조건")
             self._apply_resume(ch)
             for i in plan:                                          # 여기부터 상태를 바꾼다(검사를 모두 지났다)
@@ -686,7 +686,11 @@ class Runner:
             self.publish()
             try:
                 self._save_json(final)
-                self._save_summary()
+                try:
+                    self._save_summary()
+                except Exception as e:                              # noqa: BLE001 - 요약 저장 실패가 NAS 마무리 · 위치 저장을 막지 않게
+                    c.logs.app("summary.csv 저장 실패 · %s: %s" % (type(e).__name__, e), "error")
+                    c.logs.exc("측정 · summary.csv")
                 if self.nas is not None:
                     self.nas.finish()
                     self.nas.join(timeout=30)
@@ -1035,12 +1039,23 @@ class Runner:
         h = self.heater
         cool = h.is_tec and h.can_cool and self.cond.get("tec_cool_use", True)     # TEC: 냉각 극성 −tec_precool_pct 로 식힌 뒤 0 V(LabVIEW 2 V 예비 냉각)
         self._set(2, "%g °C 까지 냉각" % start_c)
+        step = float(self.cond.get("tec_precool_pct", 15))
+        top = float(self.cond.get("tec_cool_max_pct", 100))
+        pct = min(step, top)
         if cool:
             h.polarity("cool")
-            h.power(-float(self.cond.get("tec_precool_pct", 15)))
+            h.power(-pct)
         try:
-            T, stalled = self._loop(it, g, phase=None, with_r=False, done=lambda t, now: t <= start_c, stall=True,
-                                    frac=_frac_down(T if T is not None else start_c, start_c), what="시작 전 냉각")
+            while True:
+                T, stalled = self._loop(it, g, phase=None, with_r=False, done=lambda t, now: t <= start_c, stall=True,
+                                        frac=_frac_down(T if T is not None else start_c, start_c), what="시작 전 냉각")
+                # TEC: 고정 출력으로 정체하면 바로 멈추지 않고 냉각 출력을 한 단(tec_precool_pct) 올려 다시 식힌다(극성 그대로) - 최대(tec_cool_max_pct)에서도 정체일 때만 멈춤
+                if not (stalled and cool and step > 0 and pct < top):
+                    break
+                new = min(top, pct + step)
+                self.c.logs.app("샘플 %s · TEC 예비 냉각 출력 %g → %g %% · %.1f °C 에서 정체 · 시작 %g °C" % (it["name"], pct, new, T, start_c))
+                pct = new
+                h.power(-pct)
         finally:
             if cool and h.is_on:
                 h.power(0)
@@ -1656,6 +1671,7 @@ class Runner:
     def _save_summary(self):
         if self.folder is None:
             return
+        tec = config_mod.is_tec(self.cond)                          # 가열 장치 TEC 측정만 끝에 "가열 장치" 열(히트건 측정은 예전 그대로)
         try:
             with open(self.folder / "summary.csv", "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f)
@@ -1668,7 +1684,6 @@ class Runner:
                             "가열 흔들림 주기(s)", "냉각 흔들림 주기(s)", "가열 흔들림 진폭(°C)", "냉각 흔들림 진폭(°C)"]
                            + [x[1] for x in HOLD_COLS] + ["읽기 방식", "점 주기(s)", "실제 전압 어긋난 점 수"]
                            + (["가열 장치"] if tec else []))
-                tec = config_mod.is_tec(self.cond)                  # 가열 장치 TEC 측정만 끝에 "가열 장치" 열(히트건 측정은 예전 그대로)
                 sync = self._sync()
                 mode_txt = "동시" if sync else "순차"                 # 점 주기: 동시 = 샘플의 점 주기 중앙값 · 순차 = 측정 간격
                 for n, i in enumerate(self.order):

@@ -129,7 +129,7 @@ class Lab:
         if i is None or self.world is None:
             return self.cell0
         while len(self.cells) < len(self.world.samples):
-            self.cells.append({"T": self.t_amb, "m": 0.0})
+            self.cells.append({"T": self.tec_amb if self.tec else self.t_amb, "m": 0.0})
         return self.cells[i]
 
     def _par(self, i):

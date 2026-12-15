@@ -698,7 +698,7 @@ def _nice(x):
 class TempTest:
     def __init__(self, ctrl):
         self.c = ctrl
-        self.heater = RelayHeater(ctrl)                             # 시작 때 가열 장치(heat_source)에 맞게 다시 만든다(make_heater)
+        self.heater = RelayHeater(ctrl)                             # 시작 때 가열 장치(heat_source)가 바뀌었으면 바꾼다(make_heater)
         self._end_kind = None                                       # 시험이 끝난 까닭(done · stop · estop · abort) - 정리가 TEC 를 내릴지 바로 끌지 정한다
         self._lock = threading.Lock()
         self._busy = False
@@ -800,7 +800,7 @@ class TempTest:
                     if why:
                         raise Rejected(why)
                 self.cond = config_mod.heat_cd({k: c.cfg[k] for k in COND_KEYS})
-                self.heater = make_heater(c)
+                self.heater = make_heater(c, self.heater)
                 self.mode = mode
                 self.started = time.time()
                 self._open_folder()

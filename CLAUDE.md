@@ -144,9 +144,11 @@ firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 �
   바꾸기는 가열 장치가 쉬는 때만(`_heat_busy` - 측정 · 온도 시험 · 순회 · 히트건 켜짐 · 송풍 끄기 대기 · TEC 출력 켜짐 → "가열 장치 사용 중 · 끈 뒤 변경"). 히트건으로 바꾸면 TEC 장비를 닫는다.
 - **TEC 장비**(LabVIEW `K2110 and K2450 for VO2_20250703.vi` 기본값): 전원 장치 `tec_psu_addr` GPIB0::6::INSTR(`app/devices/psu.py TecPsu` · 모델 모름 → 명령 틀 `tec_cmd_*` · 빈 칸 = 안 보냄 ·
   기본 SCPI · 전압은 언제나 0 ~ `tec_max_volt`(14 V)로 잘라 보냄 · 연결 때 이름 → 시작 명령 → 0 V → 출력 끔 → 전류 한도(`tec_max_a` > 0)) ·
-  극성 `tec_polarity_mode`: linx(옛 Uno · LINX 펌웨어 그대로 · `tec_linx_port` COM4 · `tec_linx_pin` 12 · `tec_linx_heat_high` HIGH = 가열 · 9600 · 열면 재시작 2 초 대기 → Sync ·
-  패킷 FF 길이 번호 명령 데이터 체크섬 - 12번 HIGH 번호 1 = FF 0A 00 01 00 41 01 0C 01 59 → FF 07 00 01 00 00 07 · 응답 없거나 틀리면 한 번 다시) /
-  relay(Mega `tec_polarity_relay` · `tec_relay_heat_on`) / none(가열만 · 냉각 요청은 0). 차단 릴레이 `tec_cut_relay`(0 = 없음 · 켤 때 켜고 끈 뒤 끔).
+  극성 `tec_polarity_mode`: **relay(기본 - 실제 장비는 모터용 Mega 의 릴레이로 바꾼다)** `tec_polarity_relay`(기본 0 - 번호는 현장에서 정함 · 0 이면 "극성 릴레이 번호 필요" 로 켜기 거절) · `tec_relay_heat_on` /
+  linx(**예전 LabVIEW 방식으로 남겨 둔 선택** - 옛 Uno · LINX 펌웨어 그대로 · `tec_linx_port` COM4 · `tec_linx_pin` 12 · `tec_linx_heat_high` HIGH = 가열 · 9600 · 열면 재시작 2 초 대기 → Sync ·
+  패킷 [FF, 길이, 번호 hi, 번호 lo, 명령 hi, 명령 lo, 데이터…, 체크섬] - 12번 HIGH 번호 1 = FF 0A 00 01 00 41 01 0C 01 59 · 데이터 없는 응답 = FF 06 00 01 00 06([FF, 크기 6, 번호 hi, 번호 lo, 상태 0, 체크섬] · 상태 ≠ 0 이면 LinxError) ·
+  Sync 번호 1 명령 = FF 07 00 01 00 00 07 · 응답 없거나 틀리면 한 번 다시) / none(가열만 · 냉각 요청은 0).
+  기본값 이력 `tec_polarity_mode` ["linx"](45d4752 의 기본). 차단 릴레이 `tec_cut_relay`(0 = 없음 · 켤 때 켜고 끈 뒤 끔).
   `blocked_ports` 는 스테이지용 - 극성 보드는 COM4 여도 연다(스테이지 포트와 같으면 거절). 장치 상태 `psu` · `tecpol`(초기 설정 1 · 상태줄 점 "TEC" 하나).
 - **Controller TEC 층**(`control.py` "TEC" 묶음 · `_heater_lock`): `tec_on`(극성 가열 → 차단 릴레이 → 0 V → 출력 켬) · `tec_power(pct)` 부호 있음(+ 가열 ≤ `heater_max_pct` · − 냉각 ≤ `tec_cool_max_pct` ·
   냉각 안 씀이면 0 · 전압 = |pct| ÷ 100 × 최대 전압) · **극성은 0 V 에서만**(`_tec_flip`: 0 V → `tec_flip_wait_s` → 극성 → 대기 · 세대가 바뀌면 멈춤) ·
@@ -156,7 +158,8 @@ firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 �
 - **안전**: 가열 출력(+)만 "열선 켜짐"(차단 온도 = `tec_max_c` 100 °C · 온도 못 읽음 · 연속 최대 시간) · 냉각 출력은 막지 않는다 · 끄는 길은 `_tec_trip`("TEC 차단 · …").
   TEC 는 X · Y 이동을 막지 않는다. 비상정지는 '!' 뒤 바로 TEC 끄기(실패면 경보 `estop_tec`). 히트건 버튼 · 명령은 "가열 장치 TEC" · TEC 명령은 "가열 장치 히트건" 으로 거절.
   TEC 릴레이(극성 · 차단)는 개별 릴레이 버튼이 거절("TEC 릴레이 · TEC 버튼 사용"). 조합 검사 `config.tec_problems`.
-- **측정 · 온도 시험**: `heater.make_heater` → `TecHeater`(같은 인터페이스 · `pct` 부호 있음 · 켜기 유지 없음 · `off_now`). 스테이션 켜기 = 출력 켬 · 예비 냉각 = 냉각 극성 −`tec_precool_pct`(15 %) ·
+- **측정 · 온도 시험**: `heater.make_heater(ctrl, cur)` → `TecHeater`(같은 종류면 cur 를 그대로 - 시작 · 재개마다 새로 만들지 않는다 · 같은 인터페이스 · `pct` 부호 있음 · 켜기 유지 없음 · `off_now`). 스테이션 켜기 = 출력 켬 · 예비 냉각 = 냉각 극성 −`tec_precool_pct`(15 %) ·
+  예비 냉각이 정체하면(`heater.Stall`) 바로 멈추지 않고 냉각 출력을 `tec_precool_pct` 씩 올려(최대 `tec_cool_max_pct` · 극성 그대로 · 로그 "TEC 예비 냉각 출력 15 → 30 %") 다시 식히고, 최대 출력에서도 정체일 때만 `StartTempAbort`(히트건은 그대로) ·
   가열 전 극성 가열 · 냉각 ramp 는 `LineControl(u_min = −냉각 최대)`(냉각 단계만 음수) · 자연 냉각은 0 V 유지. 차단 온도 · 표 · 모델은 `config.heat_cd`(TEC 면 `tec_max_c` · `tec_curve` · `tec_model_*` 를
   heat_curve · heat_model_* 이름으로 - cond 에도 그 이름) · 저장은 `config.heat_save_keys`(TEC 면 tec_* 로). 재개는 가열 장치가 바뀌었으면 거절 "가열 장치 바뀜 · 새로 측정 필요".
   기록: control.csv · temp.csv 끝에 "극성" · "TEC 전압(V)"(TEC 일 때만 - 히트건 머리글 그대로) · summary.csv "가열 장치"(TEC 만) · 로그 "가열 사용 · TEC · …".

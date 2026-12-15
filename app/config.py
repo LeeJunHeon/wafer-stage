@@ -193,8 +193,8 @@ ITEMS = (
               desc="가열 장치 TEC 일 때만 사용 · 극성 전환 순서 0 V → 대기 → 극성 → 대기 → 새 전압"),
          Item("tec_off_ramp_v_s", 0.5, "float", "TEC 끄기 내림 속도", "V/s", 0, 20,
               desc="가열 장치 TEC 일 때만 사용 · 정상 끝에서 0 V 까지 내리는 속도 · 0 = 바로\n차단 · 비상정지 · 오류 · 종료는 언제나 바로"),
-         Item("tec_polarity_mode", "linx", "choice", "TEC 극성 전환", choices=(("linx", "LINX 보드(옛 Uno)"), ("relay", "Mega 릴레이"), ("none", "고정 · 가열만")),
-              desc="가열 장치 TEC 일 때만 사용 · 극성을 바꾸는 장치\n고정이면 가열 극성만 · 냉각은 자연 냉각"),
+         Item("tec_polarity_mode", "relay", "choice", "TEC 극성 전환", choices=(("relay", "Mega 릴레이"), ("linx", "LINX 보드(옛 Uno)"), ("none", "고정 · 가열만")),
+              desc="가열 장치 TEC 일 때만 사용 · 기본 = 모터용 Mega 릴레이(극성 릴레이 번호 필요)\nLINX(COM4 Uno)는 예전 LabVIEW 방식으로 남겨 둔 선택 · 고정이면 가열 극성만"),
          Item("tec_linx_port", "COM4", "str", "극성 보드 포트",
               desc="가열 장치 TEC · LINX 일 때만 사용 · 옛 Uno(LINX 펌웨어)의 시리얼 포트\n초기 설정 1 에서 선택 · 연결되면 자동 저장"),
          Item("tec_linx_pin", 12, "int", "극성 보드 핀", "번", 0, 69,
@@ -544,6 +544,7 @@ DEFAULT_HISTORY = {
     "temp_step_s": [240.0],
     "heater_slot_ms": [10],
     "temp_tune_slots": ["20,30,70,100,150,200,300"],
+    "tec_polarity_mode": ["linx"],
 }
 REMOVED_KEYS = {
     "marker_pair_px": "마커 두 장 허용은 mm(marker_pair_mm) · 지연 대기 뒤 2.9 · 5.7 px(약 0.2~0.3 mm)가 2 px 로 거절됐다",

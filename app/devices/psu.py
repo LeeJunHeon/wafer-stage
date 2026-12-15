@@ -13,13 +13,13 @@ import time
 from app.devices import meters
 from app.devices.meters import VisaError, VisaUnavailable
 
-NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+NUM_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")    # 글자에 붙은 채널 번호(V1 · I1)는 값이 아니다
 URGENT_MS = 1000                                    # 비상정지 · 종료 · 차단 때 끄기 명령의 시간 한도(ms)
 TMPL_KEYS = ("tec_cmd_idn", "tec_cmd_init", "tec_cmd_volt", "tec_cmd_curr", "tec_cmd_on", "tec_cmd_off", "tec_cmd_meas_v", "tec_cmd_meas_i")
 
 
 def first_number(txt):
-    """응답에서 첫 숫자(예 "4.180" · "V1 4.18" · "+4.18E+00"). 못 읽으면 None."""
+    """응답에서 첫 숫자(예 "4.180" · "4.180V" · "V1 4.18" · "I1 0.512" · "VOLT 4.18" · "+4.18E+00"). 못 읽으면 None."""
     v = meters.parse_float(txt)
     if v is not None:
         return v

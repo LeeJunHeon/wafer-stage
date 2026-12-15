@@ -620,6 +620,10 @@ class TecHeater:
         self.c.tec_off_urgent(why)
 
 
-def make_heater(ctrl):
-    """설정의 가열 장치(heat_source)로 측정 · 온도 시험의 가열 장치를 만든다(시작할 때마다)."""
-    return TecHeater(ctrl) if config_mod.is_tec(ctrl.cfg) else RelayHeater(ctrl)
+def make_heater(ctrl, cur=None):
+    """설정의 가열 장치(heat_source)에 맞는 측정 · 온도 시험의 가열 장치. cur 가 이미 같은 종류면 그대로 돌려준다(시작 · 재개마다 새로 만들지 않는다 -
+    TecHeater 는 Controller 만 들고 있어 측정마다 지울 상태가 없다 · RelayHeater 도 예전처럼 한 객체를 계속 쓴다). 종류가 다를 때만 새로 만든다."""
+    kind = TecHeater if config_mod.is_tec(ctrl.cfg) else RelayHeater
+    if cur is not None and type(cur) is kind:
+        return cur
+    return kind(ctrl)

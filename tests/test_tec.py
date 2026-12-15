@@ -4,23 +4,30 @@
 히트건 시험은 고치지 않는다 - 기본(heatgun)은 lab.tec 이 꺼져 있어 열 모델이 예전과 같다.
 """
 
+import time
+
 import pytest
 
 from app import config as config_mod
 from app.devices import linx as linx_mod
 from app.devices.psu import first_number
+from app.jobs.run import DONE
 from app.safety import Rejected
-from tests.conftest import wait_for
+from tests.conftest import SEARCH, alarm_lines, wait_for
 from tests.fakes.fake_linx import FakeLinxBoard
 
 PIN = 12
 
 
 def tec_ctrl(make_ctrl, connect_tec=True, time_scale=20.0, **kw):
-    """TEC 세계의 Controller: 전원 장치 주소를 VISA 목록에 넣고 · LINX 보드를 꽂고 · 극성은 12번 핀(HIGH = 가열)에서 읽는다."""
-    opts = dict(heat_source="tec", time_scale=time_scale)
+    """TEC 세계의 Controller(LINX 시험이 많아 극성 방식을 주지 않으면 linx - 설정 기본은 relay): 전원 장치 주소를 VISA 목록에 넣고 · LINX 보드를 꽂고 ·
+    극성은 12번 핀(HIGH = 가열) · relay 면 보드 릴레이에서 읽는다."""
+    opts = dict(heat_source="tec", time_scale=time_scale, tec_polarity_mode="linx")
     opts.update(kw)
-    ctrl = make_ctrl(**opts)
+    return tec_setup(make_ctrl(**opts), connect_tec)
+
+
+def tec_setup(ctrl, connect_tec=True):
     lab = ctrl.lab
     lab.tec = True
     lab.addrs.append(lab.psu_addr)
@@ -52,14 +59,16 @@ def psu_cmds(ctrl):
 
 # ---------------------------------------------------------------- 순수 함수
 def test_linx_packet_bytes():
-    """요청서의 예: 12번 HIGH 번호 1 → FF 0A 00 01 00 41 01 0C 01 59 · 응답 FF 07 00 01 00 00 07."""
-    assert linx_mod.packet(1, linx_mod.CMD_DWRITE, linx_mod.dwrite_data([12], [1])) == bytes.fromhex("FF0A0001004101 0C0159".replace(" ", ""))
+    """12번 HIGH 번호 1 → FF 0A 00 01 00 41 01 0C 01 59 · Sync 번호 1 = FF 07 00 01 00 00 07(명령) · 데이터 없는 응답 = FF 06 00 01 00 06."""
+    assert linx_mod.packet(1, linx_mod.CMD_DWRITE, linx_mod.dwrite_data([12], [1])) == bytes.fromhex("FF0A00010041010C0159")
     assert linx_mod.packet(1, linx_mod.CMD_SYNC) == bytes.fromhex("FF070001000007")
-    assert linx_mod.parse_reply(bytes.fromhex("FF070001000007"), 1) == b""
+    assert linx_mod.parse_reply(bytes.fromhex("FF0600010006"), 1) == b""
     with pytest.raises(linx_mod.LinxError):
-        linx_mod.parse_reply(bytes.fromhex("FF070001000008"), 1)    # 체크섬
+        linx_mod.parse_reply(bytes.fromhex("FF0600010107"), 1)      # 상태 1(실패)
     with pytest.raises(linx_mod.LinxError):
-        linx_mod.parse_reply(bytes.fromhex("FF070002000008"), 1)    # 번호
+        linx_mod.parse_reply(bytes.fromhex("FF0600010007"), 1)      # 체크섬
+    with pytest.raises(linx_mod.LinxError):
+        linx_mod.parse_reply(bytes.fromhex("FF0600020007"), 1)      # 번호
     assert linx_mod.dwrite_data([2, 3, 12], [1, 0, 1]) == [3, 2, 3, 12, 0b101]
 
 
@@ -67,12 +76,17 @@ def test_first_number():
     assert first_number("4.180") == pytest.approx(4.18)
     assert first_number("V1 4.18") == pytest.approx(4.18)
     assert first_number("+4.18E+00") == pytest.approx(4.18)
+    assert first_number("I1 0.512") == pytest.approx(0.512)
+    assert first_number("4.180V") == pytest.approx(4.18)
+    assert first_number("VOLT 4.18") == pytest.approx(4.18)
     assert first_number("없음") is None
 
 
 def test_defaults_and_problems():
     d = {it.key: it.default for it in config_mod.ITEMS}
     assert d["heat_source"] == "heatgun"
+    assert d["tec_polarity_mode"] == "relay" and d["tec_polarity_relay"] == 0       # 실제 장비 = 모터용 Mega 릴레이 · 번호는 현장에서
+    assert config_mod.DEFAULT_HISTORY["tec_polarity_mode"] == ["linx"]
     assert d["tec_psu_addr"] == "GPIB0::6::INSTR" and d["tec_max_volt"] == 14.0
     assert d["tec_linx_port"] == "COM4" and d["tec_linx_pin"] == 12 and d["tec_linx_heat_high"] is True
     assert d["tec_precool_pct"] == 15
@@ -304,3 +318,122 @@ def test_heater_state_view(make_ctrl):
     ht = ctrl.state.snapshot()["heater"]
     assert ht["source"] == "tec" and ht["tec"]["output"] and ht["tec"]["pct"] == 30.0 and ht["tec"]["polarity"] == "heat"
     ctrl.run_command("tec_off_now")
+
+
+def test_relay_default_needs_number(make_ctrl):
+    """기본 극성 방식(relay)에 번호가 0 이면 켜기 거절 "극성 릴레이 번호 필요"."""
+    ctrl = make_ctrl(heat_source="tec", time_scale=20.0)
+    assert ctrl.cfg["tec_polarity_mode"] == "relay"
+    tec_setup(ctrl)
+    with pytest.raises(Rejected, match="극성 릴레이 번호 필요"):
+        ctrl.run_command("tec_on")
+
+
+# ---------------------------------------------------------------- 끝까지 측정 · 온도 시험
+FAST = 200.0
+POL_RELAY = 6
+TEC_RUN = dict(heat_source="tec", tec_polarity_mode="relay", tec_polarity_relay=POL_RELAY, run_cooler_mode="none")
+
+
+def _one_sample(ready_ctrl, **cfg):
+    ctrl = ready_ctrl(time_scale=FAST, **dict(SEARCH, **cfg))           # 접촉은 test_station_first 와 같은 전기 탐색
+    if config_mod.is_tec(ctrl.cfg):
+        tec_setup(ctrl)
+    ctrl.run_command("samples_find")
+    use = [s for s in ctrl.prep.samples if s["use"]]
+    for s in use[1:]:
+        ctrl.run_command("sample_use", {"id": s["id"], "use": False})
+    saved = []
+    orig = ctrl.save_position
+
+    def spy(why, *a, **k):
+        saved.append(why)
+        return orig(why, *a, **k)
+    ctrl.save_position = spy
+    return ctrl, use[0]["id"], saved
+
+
+def _run_to_end(ctrl, timeout=120):
+    ctrl.run_command("run_start")
+    assert wait_for(lambda: not ctrl.runner.active, timeout), "측정이 끝나지 않았다"
+
+
+def _summary(ctrl):
+    lines = (ctrl.runner.folder / "summary.csv").read_text(encoding="utf-8-sig").splitlines()
+    return [ln.split(",") for ln in lines]
+
+
+@pytest.mark.parametrize("source", ["heatgun", "tec"])
+def test_one_sample_to_end_writes_summary(ready_ctrl, source):
+    cfg = dict(TEC_RUN) if source == "tec" else {}
+    ctrl, sid, saved = _one_sample(ready_ctrl, **cfg)
+    _run_to_end(ctrl)
+    it = ctrl.runner.items[sid]
+    assert it["status"] == DONE, (it["status"], it["reason"], alarm_lines(ctrl))
+    rows = _summary(ctrl)
+    assert len(rows) == 2, rows                                      # 머리글 + 1행
+    assert ("가열 장치" in rows[0]) == (source == "tec")
+    if source == "tec":
+        assert rows[1][rows[0].index("가열 장치")] == "TEC"
+    assert "측정 끝" in saved, saved
+
+
+def test_tec_relay_full_run_polarity_at_zero_volt(ready_ctrl):
+    ctrl, sid, _saved = _one_sample(ready_ctrl, run_start_c=30.0, run_heater_off_c=85.0, run_cool_end_c=30.0, **TEC_RUN)
+    lab, fw = ctrl.lab, ctrl.fake_fw
+    flips = []
+    orig = fw.on_relay
+    prev = {"v": bool(fw.relay[POL_RELAY - 1])}
+
+    def watch(relay, pct):
+        on = bool(relay[POL_RELAY - 1])
+        if on != prev["v"]:
+            prev["v"] = on
+            volts = [c for _t, c in lab.psu_log if c.startswith("VOLT")]
+            flips.append((on, volts[-1] if volts else None, lab.psu_v))
+        if orig is not None:
+            orig(relay, pct)
+    fw.on_relay = watch
+    with lab.lock:
+        for c in [lab.cell0] + lab.cells:
+            c["T"] = 30.0
+    _run_to_end(ctrl, 180)
+    it = ctrl.runner.items[sid]
+    assert it["status"] == DONE, (it["status"], it["reason"], alarm_lines(ctrl))
+    assert flips, "극성 릴레이가 한 번도 바뀌지 않았다(냉각 극성 안 씀)"
+    assert all(v == "VOLT 0.000" and pv == 0.0 for _on, v, pv in flips), flips     # 전압이 걸린 채 극성을 바꾸지 않는다
+    head = (ctrl.runner.folder / (it["name"] + "_0.10V_control.csv")).read_text(encoding="utf-8-sig").splitlines()[0].split(",")
+    assert head[-2:] == ["극성", "TEC 전압(V)"], head
+    cmds = [c for _t, c in lab.psu_log if c.startswith(("VOLT", "OUTP"))]
+    assert cmds[-2:] == ["VOLT 0.000", "OUTP OFF"], cmds[-6:]
+    assert not lab.psu_out
+
+
+def test_tec_precool_steps_up_when_stalled(ready_ctrl):
+    """주위 24 °C · 시작 20 °C: 예비 냉각 15 % 는 약 20.9 °C 에서 정체 → 출력을 한 단 올려 시작 온도에 닿고 측정이 이어진다."""
+    ctrl, sid, _saved = _one_sample(ready_ctrl, run_start_c=20.0, run_heater_off_c=40.0, run_cool_end_c=30.0, **TEC_RUN)
+    _run_to_end(ctrl, 180)
+    it = ctrl.runner.items[sid]
+    assert it["status"] == DONE, (it["status"], it["reason"], alarm_lines(ctrl))
+    assert any("TEC 예비 냉각 출력 15 → 30 %" in ln for ln in ctrl.logs.recent) or \
+        "TEC 예비 냉각 출력 15 → 30 %" in _app_log(ctrl), "출력 단계 상승 로그 없음"
+
+
+def _app_log(ctrl):
+    p = ctrl.logs.root / time.strftime("%Y-%m-%d") / "app.log"
+    return p.read_text(encoding="utf-8") if p.exists() else ""
+
+
+def test_tec_env_fit_saves_tec_table_only(make_ctrl):
+    ctrl = tec_ctrl(make_ctrl, time_scale=FAST, tec_polarity_mode="relay", tec_polarity_relay=POL_RELAY, temp_test_coolers=[],
+                    run_heater_off_c=60.0, run_cool_end_c=35.0, run_start_c=30.0)
+    ctrl.lab.world = None
+    hg = {k: ctrl.cfg[k] for k in ("heat_curve", "heat_model_k", "heat_model_tau_s", "heat_model_theta_s")}
+    assert not ctrl.cfg["tec_curve"]
+    ctrl.run_command("temptest_start", {"mode": "env"})
+    assert ctrl.temptest.active
+    assert wait_for(lambda: not ctrl.temptest.active, 180), "환경 맞추기가 끝나지 않았다"
+    t = ctrl.temptest
+    assert t.result == "완료" or str(t.result).startswith("완료"), (t.result, t.notes, alarm_lines(ctrl))
+    assert ctrl.cfg["tec_curve"], "TEC 표 저장 안 됨"
+    assert {k: ctrl.cfg[k] for k in hg} == hg                        # 히트건 표 · 모델은 그대로
