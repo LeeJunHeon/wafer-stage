@@ -133,6 +133,12 @@ function drawPlate() {
 }
 
 /* ---- 웨이퍼 · 측정 점(핀 사각형) - 화면(문 기준) 판 mm. 점 안에는 글을 쓰지 않는다(보고 있는 점의 이름만 사진 밖 띠에) ---- */
+// 웨이퍼 지름 글: 원 · 격자는 설정 지름 · 사진에서 맞춘 지름은 괄호로("100 mm (맞춤 99.4)")
+function wdiam(w) {
+  const f = Number(w.d_fit_mm);
+  return Number(w.d_mm).toFixed(0) + " mm" + (Number.isFinite(f) && w.d_fit_mm != null ? " (맞춤 " + f.toFixed(1) + ")" : "");
+}
+
 function waferKids(w, k) {
   const g = svgEl("g"), pts = (w.voutline || []).map((p) => p.join(",")).join(" ");
   g.append(svgEl("polygon", { points: pts, fill: "none", stroke: "#FFFFFF", "stroke-width": 3 * k }));
@@ -453,7 +459,7 @@ function renderMeasure() {
   const n = (S.samples || []).length, used = (S.samples || []).filter((s) => s.use).length;
   const offWarn = ph && ph.pos_off_mm != null && ph.pos_off_mm > (S.cfg.pos_warn_mm != null ? S.cfg.pos_warn_mm : 2);       // 헤드 위치 차이는 주의 거리(2 mm)를 넘을 때만 붙인다
   const wf = S.wafer, spots = (S.samples || []).filter((s) => s.spot).length;
-  const wtxt = wf ? "웨이퍼 1장 · 지름 " + wf.d_mm.toFixed(1) + " mm · 측정 점 " + spots + "개" : spots ? "측정 점 " + spots + "개" : "";     // 웨이퍼 · 측정 점 요약(예상 시간은 체크한 점 수로 - 조각 샘플과 같다)
+  const wtxt = wf ? "웨이퍼 1장 · 지름 " + wdiam(wf) + " · 측정 점 " + spots + "개" : spots ? "측정 점 " + spots + "개" : "";     // 웨이퍼 · 측정 점 요약(예상 시간은 체크한 점 수로 - 조각 샘플과 같다)
   ms.info.textContent = find && ph ? (wtxt ? wtxt + " · " : "") + "사진 " + fmtClock(find.t) + " · " + n + "개 중 " + used + "개 측정" + (offWarn ? " · 헤드 위치 차이 " + ph.pos_off_mm.toFixed(1) + " mm" : "") : "";
   ms.legend.textContent = spots ? "채움 = 완료 · 빨강 = 실패 · 흐림 = 체크 안 함 · 점선 원 = 가장자리 여유" : "✓ 완료 · ✕ 실패 · 흐림 = 체크 안 함 · 점선 = 미확인";
   ms.legend.style.visibility = n ? "" : "hidden";                 // 샘플이 없으면 범례를 숨긴다(자리는 그대로 - 사진이 밀리지 않게)
@@ -553,7 +559,7 @@ function openSpotEdit() {
     const run = running(), n = spots().length;
     if (st.sel != null && !spots().some((s) => s.id === st.sel)) st.sel = null;
     const w = S.wafer;
-    info.textContent = (w ? "웨이퍼 지름 " + w.d_mm.toFixed(1) + " mm · " : "웨이퍼 없음 · ") + "측정 점 " + n + "개";
+    info.textContent = (w ? "웨이퍼 지름 " + wdiam(w) + " · " : "웨이퍼 없음 · ") + "측정 점 " + n + "개";
     const s = st.sel != null ? spots().find((q) => q.id === st.sel) : null;
     selLine.textContent = s ? "선택 · " + ((rowOf(s.id) || {}).name || s.name) + (s.spot.rel ? " · X " + s.spot.rel[0].toFixed(1) + " · Y " + s.spot.rel[1].toFixed(1) + " mm" : "") : st.pick ? "추가할 위치 선택됨" : "선택 없음";
     const why = run ? "측정 중 사용 불가" : st.busy ? "처리 중" : "";

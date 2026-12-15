@@ -26,7 +26,7 @@ MARKER_N = 3                                       # 헤드 마커: 가장 최�
 SNAP_MM = 8.0                                      # 판 사진을 누른 자리가 샘플 가운데에서 이 안이면 그 샘플의 핀 놓을 자리(pin)로 붙는다
 AT_TOL_MM = 0.2                                    # "그 자리에 있다"고 보는 차이
 LOWER_TOL_MM = 0.05                                # 샘플로 이동한 뒤 내리기 전: st 로 다시 읽은 X · Y 가 목표와 이 안이어야 내린다
-WAFER_GRID_KEYS = ("pin_long_mm", "pin_short_mm", "pin_long_axis", "wafer_gap_long_mm", "wafer_gap_short_mm", "wafer_edge_mm")   # 자동 격자를 정하는 설정
+WAFER_GRID_KEYS = ("pin_long_mm", "pin_short_mm", "pin_long_axis", "wafer_gap_long_mm", "wafer_gap_short_mm", "wafer_edge_mm", "wafer_diam_mm")   # 자동 격자를 정하는 설정
 
 
 class Prep:
@@ -41,7 +41,7 @@ class Prep:
         self.pos_off_mm = None                      # 마지막 위치 확인 결과(mm)
         self._pos_block = False                     # 위치 확인 경보(측정 시작 막음) - pos_block 으로 읽고 쓴다
         self.samples = []
-        self.wafer = None                           # 인식한 웨이퍼 {"center", "d_mm", "resid_mm", "outline"} (판 mm) | None
+        self.wafer = None                           # 인식한 웨이퍼 {"center"(맞춘 원), "d_mm"(설정 지름), "d_fit_mm"(맞춘 지름), "resid_mm", "cover", "outline"} (판 mm) | None
         self._grid_sig = None                       # 자동 격자를 만든 설정(WAFER_GRID_KEYS 값) - 바뀌면 다시 만들거나 알림
         self.spots_edited = False                   # 측정 점을 사람이 고쳤는가(추가 · 옮기기 · 지우기 - 설정이 바뀌어도 자동으로 다시 만들지 않는다)
         self.find_info = None                       # {"t", "n", "notes", "path", "ms"}
@@ -1069,7 +1069,8 @@ class Prep:
                                     layout=c["sample_layout"], rows=c["sample_grid_rows"], cols=c["sample_grid_cols"], faint=c["detect_faint"], wafer=wcfg)
         wf = res.get("wafer")
         if wf is not None:
-            self.c.logs.app("웨이퍼 인식 · 지름 %.1f mm · 잔차 %.1f mm" % (wf["d_mm"], wf["resid_mm"]))
+            self.c.logs.app("웨이퍼 인식 · 맞춘 지름 %.1f mm (설정 %g mm) · 덮음 %.0f %% · 가운데 X %.1f · Y %.1f mm"
+                            % (wf["d_fit_mm"], wf["d_mm"], 100.0 * wf["cover"], wf["center"][0], wf["center"][1]))
         self._note_shift(res.get("shift"))
         if emp is None and not self.calib.d.get("empty"):
             res["notes"].append("빈 판 사진 없음 · 사진 한 장으로 검출")
@@ -1088,7 +1089,7 @@ class Prep:
         self._refresh_samples(reset_use=True)
         self.c.runner.reset()                                        # 새 사진 · 새 샘플: 지난 측정 진행 표시는 비운다(파일은 그대로)
         self.find_info = {"t": self.photo["t"], "n": len(self.samples), "notes": res["notes"], "path": res["path"], "ms": int((time.monotonic() - t0) * 1000),
-                          "shift": res.get("shift"), "wafer": None if wf is None else {"d_mm": wf["d_mm"], "resid_mm": wf["resid_mm"]}}
+                          "shift": res.get("shift"), "wafer": None if wf is None else {"d_mm": wf["d_mm"], "d_fit_mm": wf["d_fit_mm"], "resid_mm": wf["resid_mm"], "cover": wf["cover"]}}
         if res["notes"]:
             self.c.state.alarm("find", " · ".join(res["notes"]), NOTICE, dismiss=True)
         else:
@@ -1165,7 +1166,13 @@ class Prep:
 
     def on_settings(self):
         """설정이 바뀌었다(핀 크기 · 판 한 변 등): 샘플의 자리 · "핀보다 작음"을 다시 계산한다(사람이 고른 포함/제외는 그대로).
-        웨이퍼 측정 점: 격자를 정하는 설정(WAFER_GRID_KEYS)이 바뀌었으면 측정 전이고 사람이 고치지 않았을 때만 자동 격자를 다시 만든다 - 아니면 알림."""
+        웨이퍼 측정 점: 격자를 정하는 설정(WAFER_GRID_KEYS)이 바뀌었으면 측정 전이고 사람이 고치지 않았을 때만 자동 격자를 다시 만든다 - 아니면 알림.
+        웨이퍼 반지름은 언제나 설정 지름 / 2(가운데는 그대로) - 지름 설정이 바뀌면 원 · 가장자리 여유 원을 바로 고친다."""
+        if self.wafer is not None and float(self.wafer["d_mm"]) != float(self.cfg["wafer_diam_mm"]):
+            self.wafer = dict(self.wafer, d_mm=round(float(self.cfg["wafer_diam_mm"]), 2))
+            r, (cx, cy) = self.wafer["d_mm"] / 2.0, self.wafer["center"]
+            self.wafer["outline"] = [[round(cx + r * float(np.cos(t)), 2), round(cy + r * float(np.sin(t)), 2)]
+                                     for t in np.linspace(0.0, 2.0 * np.pi, len(self.wafer["outline"]) or 120, endpoint=False)]
         if self.wafer is not None and self._grid_sig is not None and self._grid_sig != self._grid_key():
             if not self.spots_edited and not self.c.runner.items:
                 self.samples = self._wafer_grid()
@@ -1629,7 +1636,7 @@ class Prep:
         wf = self.wafer
         if wf is None:
             return None
-        return {"center": wf["center"], "d_mm": wf["d_mm"], "resid_mm": wf["resid_mm"], "outline": wf["outline"],
+        return {"center": wf["center"], "d_mm": wf["d_mm"], "d_fit_mm": wf.get("d_fit_mm"), "cover": wf.get("cover"), "resid_mm": wf.get("resid_mm"), "outline": wf["outline"],
                 "edge_r": round(max(0.0, float(wf["d_mm"]) / 2.0 - float(self.cfg["wafer_edge_mm"])), 2),
                 "vcenter": self._vplate(wf["center"]), "voutline": [self._vplate(q) for q in wf["outline"]]}
 

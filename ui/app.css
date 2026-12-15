@@ -374,4 +374,5 @@ table.tb.tt-tune tr.sel td { font-weight: 700; }                         /* 히�
 .row.top { align-items: flex-start; }
 .three { display: flex; flex-wrap: wrap; gap: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .three > .grp { flex: 1 1 240px; }
-.wmap-svg { display: block; flex: none; }                                    /* 측정 결과 [웨이퍼 지도] - 그림 560 × 470 고정 */
+/* 측정 결과 [웨이퍼 지도]: viewBox 560 × 470 그대로 창에 맞춰 줄인다(창 높이 − 80 안에 제목 · 값 고르기 · 아래 글 · 버튼 줄 약 220 + 여유) - 스크롤 없이 다 보이게 */
+.wmap-svg { display: block; flex: none; width: min(560px, calc((100vh - 300px) * 560 / 470)); max-width: 100%; height: auto; aspect-ratio: 560 / 470; }

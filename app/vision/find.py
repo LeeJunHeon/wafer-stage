@@ -12,8 +12,10 @@
 - 판 사각형 밖(가운데가 0 ~ 한 변 밖)의 샘플은 어떤 배치에서도 내지 않는다.
 - 출력(샘플마다, 판 mm): 가운데 · 윤곽 · 가로 세로 · 넓이 · 약함 여부. 순서는 사진에서 윗줄부터 왼쪽 → 오른쪽.
 - 핀 놓을 자리(pin_place): 윤곽 안에서 핀 사각형이 가장 넉넉히 들어가는 자리(같으면 가운데에 가까운 곳 - 삼각형 · 사다리꼴은 넓은 쪽으로).
-- 웨이퍼(wafer=켬 · v3): 빈 판 비교에서 조각 검출이 "큰 덩어리"로 버리는 덩어리만 원으로 맞춘다(refdiff.wafer_circles - 조각 검출의 값 · 결과는 그대로).
-  지름 · 잔차가 맞고 원 가운데가 판 사각형 안이면 웨이퍼 하나 → 반환 "wafer" · 조각 후보는 내지 않는다(원 안 · 둘레 = 반사 · 먼지 / 원 밖 = 알림 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시").
+- 웨이퍼(wafer=켬 · v3): 빈 판 비교의 차이 마스크 화소 전체에서 지름을 아는 원을 RANSAC 으로 찾는다(refdiff.wafer_circles - 테두리가 끊겨도 됨 · 조각 검출의 값 · 결과는 그대로).
+  지름 · 둘레 덮음 · 차이 세기가 맞고 원 가운데가 판 사각형 안이면 웨이퍼 하나 → 반환 "wafer"(가운데 = 맞춘 원 · 반지름 = 설정 지름 / 2 · 맞춘 지름 "d_fit_mm") ·
+  조각 후보는 내지 않는다(원 안 · 둘레 = 반사 · 먼지 / 원 밖 = 알림 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시").
+  후보가 통과 못 했거나 큰 차이 덩어리가 있는데 웨이퍼가 없으면 알림 "웨이퍼 인식 실패 · <까닭> · [측정 점 편집]으로 직접 배치 가능".
   빈 판 정렬이 실패해 사진 한 장으로 찾으면 웨이퍼는 보지 않는다(큰 차이 덩어리가 보이면 알림 "빈 판 정렬 실패 · 웨이퍼 인식 불가 · 측정 점 직접 배치 가능").
 """
 
@@ -53,7 +55,7 @@ def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=
     wafer = None(웨이퍼 안 봄) | {"d_mm", "tol_mm"}(웨이퍼 인식 켬).
     반환 {"samples": [...], "notes": [주의 문구], "path": "빈 판 비교" | "사진 한 장", "ms": 걸린 시간,
     "shift": 빈 판 사진 대비 밀림 {"dx", "dy", "mm"(판 mm), "rot"(°)} | None(정렬 안 됨),
-    "wafer": {"center": [x, y] 판 mm, "d_mm", "resid_mm", "outline": 원 둘레 점(판 mm)} | None}. 샘플 좌표는 판 mm(사각형 꼭짓점 A = 0, 0)."""
+    "wafer": {"center": [x, y] 판 mm, "d_mm"(설정 지름), "d_fit_mm"(맞춘 지름), "resid_mm", "cover", "outline": 원 둘레 점(판 mm)} | None}. 샘플 좌표는 판 mm(사각형 꼭짓점 A = 0, 0)."""
     t0 = time.perf_counter()
     lg = log or _quiet
     params = layout_params(layout, rows, cols, faint)
@@ -117,7 +119,12 @@ def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=
         lg("판 밖 후보 %d개 제외" % outside)
     wf = None
     if wafer and path == "빈 판 비교":
-        wf = pick_wafer(res.diag.get("wafer") or [], mm_px, margin_mm, size_x, size_y, lg)
+        wf, why = pick_wafer(res.diag.get("wafer") or [], mm_px, margin_mm, size_x, size_y, float(wafer["d_mm"]), lg)
+        if wf is None and not why and int(res.diag.get("big_blobs") or 0) > 0:
+            why = "원 둘레 못 찾음"                                       # 웨이퍼만 한 차이는 있는데 원이 안 맞음
+        if wf is None and why:
+            notes.append("웨이퍼 인식 실패 · %s · [측정 점 편집]으로 직접 배치 가능" % why)
+            lg("웨이퍼 인식 실패 · %s" % why)
     if wf is not None:
         r = wf["d_mm"] / 2.0
         far = [s for s in out if float(np.hypot(s["plate"][0] - wf["center"][0], s["plate"][1] - wf["center"][1])) > r + WAFER_RIM_MM]
@@ -132,24 +139,26 @@ def find_samples(cur, empty, ppmm, margin_mm=0.0, log=None, layout="free", rows=
     return {"samples": out, "notes": notes, "path": path, "ms": round((time.perf_counter() - t0) * 1000.0), "shift": shift, "wafer": wf}
 
 
-def pick_wafer(cands, mm_px, margin_mm, size_x, size_y, log=_quiet):
-    """웨이퍼 후보(refdiff.wafer_circles - crop px) 중 통과(지름 · 잔차)하고 원 가운데가 판 사각형 안인 가장 넓은 것 → 판 mm 웨이퍼 dict | None.
-    감지 영역 경계 근처 버림(ref_edge_k)은 웨이퍼에 쓰지 않는다. 로그 "웨이퍼 인식 · 지름 99.7 mm · 잔차 0.2 mm" · 통과 못 한 후보는 까닭 한 줄."""
+def pick_wafer(cands, mm_px, margin_mm, size_x, size_y, d_mm, log=_quiet):
+    """웨이퍼 후보(refdiff.wafer_circles - crop px · 하나) 가 통과(지름 · 둘레 덮음 · 차이 세기)하고 원 가운데가 판 사각형 안이면 → (판 mm 웨이퍼 dict, "") · 아니면 (None, 까닭 | "").
+    가운데는 맞춘 원 · 반지름(격자 · 가장자리 여유 원 · 화면 · 기록)은 설정 지름 d_mm / 2 - 맞춘 지름은 통과 확인 · 로그 · 기록("d_fit_mm")에만.
+    로그 "웨이퍼 인식 · 지름 99.4 mm (설정 100 mm) · 덮음 92 %" · 통과 못 한 후보는 까닭 한 줄. 까닭이 없으면(웨이퍼로 볼 원 없음) ""."""
     for c in cands:
         cx, cy = float(c["cx"]) * mm_px - margin_mm, float(c["cy"]) * mm_px - margin_mm
         why = c.get("why") or ""
-        if c.get("ok") and not (0.0 <= cx <= size_x and 0.0 <= cy <= size_y):
+        if not why and not (0.0 <= cx <= size_x and 0.0 <= cy <= size_y):
             why = "가운데가 판 사각형 밖"
         if not c.get("ok") or why:
-            log("웨이퍼 후보 제외 · 넓이 %.0f mm² · %s" % (float(c.get("area_mm2") or 0.0), why))
-            continue
-        r = float(c["d_mm"]) / 2.0
+            log("웨이퍼 후보 제외 · 맞춘 지름 %.1f mm · 덮음 %.0f %% · %s" % (float(c.get("d_fit_mm") or 0.0), 100.0 * float(c.get("cover") or 0.0), why))
+            return None, why
+        r = float(d_mm) / 2.0
         th = np.linspace(0.0, 2.0 * np.pi, WAFER_OUTLINE_N, endpoint=False)
-        wf = {"center": [round(cx, 2), round(cy, 2)], "d_mm": round(float(c["d_mm"]), 2), "resid_mm": round(float(c["resid_mm"]), 3),
+        wf = {"center": [round(cx, 2), round(cy, 2)], "d_mm": round(float(d_mm), 2), "d_fit_mm": round(float(c["d_fit_mm"]), 2),
+              "resid_mm": round(float(c["resid_mm"]), 3), "cover": round(float(c["cover"]), 3),
               "outline": [[round(cx + r * float(np.cos(t)), 2), round(cy + r * float(np.sin(t)), 2)] for t in th]}
-        log("웨이퍼 인식 · 지름 %.1f mm · 잔차 %.1f mm" % (wf["d_mm"], wf["resid_mm"]))
-        return wf
-    return None
+        log("웨이퍼 인식 · 지름 %.1f mm (설정 %g mm) · 덮음 %.0f %% · 잔차 %.2f mm" % (wf["d_fit_mm"], float(d_mm), 100.0 * wf["cover"], wf["resid_mm"]))
+        return wf, ""
+    return None, ""
 
 
 def big_blob(cur, empty, valid, ppmm, wafer_d_mm):

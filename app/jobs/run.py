@@ -1775,14 +1775,14 @@ class Runner:
 
 
 def wafer_info(c, used):
-    """측정 시작 때 웨이퍼 정보(run.json wafer): 웨이퍼를 인식했고 잴 점에 측정 점이 있을 때만 - 가운데 · 지름 · 핀 크기 · 핀 긴 쪽 방향(웨이퍼 기준 좌표 - +X 오른쪽 · +Y 안쪽)."""
+    """측정 시작 때 웨이퍼 정보(run.json wafer): 웨이퍼를 인식했고 잴 점에 측정 점이 있을 때만 - 가운데 · 지름(설정) · 맞춘 지름(d_fit_mm - 사람이 넣은 웨이퍼면 None) · 핀 크기 · 핀 긴 쪽 방향(웨이퍼 기준 좌표 - +X 오른쪽 · +Y 안쪽)."""
     wf = c.prep.wafer
     if wf is None or not any(s.get("spot") for s in used):
         return None
     u, _v = c.prep._pin_axes()
     cx, cy = wf["center"]
     lr = c.prep._rel((cx + float(u[0]), cy + float(u[1])))
-    return {"center": list(wf["center"]), "d_mm": wf["d_mm"], "pin_mm": [float(c.cfg["pin_long_mm"]), float(c.cfg["pin_short_mm"])],
+    return {"center": list(wf["center"]), "d_mm": wf["d_mm"], "d_fit_mm": wf.get("d_fit_mm"), "pin_mm": [float(c.cfg["pin_long_mm"]), float(c.cfg["pin_short_mm"])],
             "long_rel": None if lr is None else [round(lr[0], 4), round(lr[1], 4)]}
 
 

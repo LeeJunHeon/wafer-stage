@@ -1,11 +1,12 @@
 """4인치 웨이퍼 측정: 빈 판 비교로 웨이퍼 원 인식(app/vision/refdiff.py · find.py) · 핀 크기 격자 측정 점(app/prep.py) · 점마다 R–T 기록(app/jobs/run.py).
-가짜 세계에 웨이퍼 한 장을 놓는다(World.place_wafer - 기본 세계는 그대로 조각 샘플 9개)."""
+가짜 세계에 웨이퍼 한 장을 놓는다(World.place_wafer - 기본 세계는 그대로 조각 샘플 9개) · 테두리가 끊긴 웨이퍼는 합성 사진(_syn_pair)으로 본다."""
 
 import csv
 import json
 import math
 import re
 
+import cv2
 import numpy as np
 import pytest
 
@@ -16,7 +17,7 @@ from app import geometry as geo
 from tests.conftest import SEARCH, wait_for
 
 FAST = 200.0
-RAMP = dict(run_heat_rate_c_min=20.0, run_cool_rate_c_min=20.0)
+RAMP = dict(run_cool_rate_c_min=20.0)
 WAFER = dict(px=78.0, py=76.0, d=100.0)
 GRID = dict(pin_long_mm=10.0, pin_short_mm=2.0, wafer_gap_long_mm=2.0, wafer_gap_short_mm=4.0, wafer_edge_mm=5.0, wafer_diam_mm=100.0)
 
@@ -43,12 +44,13 @@ def _overlap(a, b):
 
 # ---------------------------------------------------------------------------
 def test_wafer_found_by_empty_plate_compare(ready_ctrl):
-    """a. 웨이퍼 한 장: 지름 · 가운데가 ±1 mm 안 · 조각 샘플 0개(모든 점이 측정 점)."""
+    """a. 웨이퍼 한 장: 맞춘 지름 ±2 mm · 쓰는 지름 = 설정 지름 · 가운데 ±1 mm · 조각 샘플 0개(모든 점이 측정 점)."""
     ctrl = _wafer_ctrl(ready_ctrl)
     r = ctrl.run_command("samples_find")
     wf = ctrl.prep.wafer
     assert wf is not None, "웨이퍼를 찾아야 한다: %s" % r["notes"]
-    assert abs(wf["d_mm"] - WAFER["d"]) <= 1.0, wf
+    assert abs(wf["d_fit_mm"] - WAFER["d"]) <= 2.0, wf
+    assert wf["d_mm"] == GRID["wafer_diam_mm"], wf
     assert math.hypot(wf["center"][0] - WAFER["px"], wf["center"][1] - WAFER["py"]) <= 1.0, wf
     assert ctrl.prep.samples and all(s.get("spot") for s in ctrl.prep.samples), "조각 샘플이 없어야 한다"
     assert not any("조각" in n for n in r["notes"]), r["notes"]
@@ -71,6 +73,92 @@ def test_default_world_has_no_wafer_and_same_chips(ready_ctrl):
     assert len(on["samples"]) == len(off["samples"]) >= 8
     assert repr(on["samples"]) == repr(off["samples"]), "웨이퍼 인식이 조각 결과를 바꾸면 안 된다"
     assert on["notes"] == off["notes"] and on["path"] == off["path"]
+
+
+# ---------------------------------------------------------------------------
+# 합성 사진: 빈 판(판 결 + 잡음)에 지름 100 원판을 그린 사진을 find_samples 에 바로 넣는다(테두리가 끊긴 웨이퍼 - refdiff.wafer_circles RANSAC)
+SYN_S = 154.0                                   # 판 한 변(mm)
+SYN_C = (80.0, 75.0)                            # 원판 가운데(판 mm)
+SYN_TINT = -24.0                                # 원판의 밝기 차이(회색 단계 · 세 채널 같게)
+
+
+def _syn_pair(field, r_mm=50.0):
+    """(지금 사진, 빈 판 사진). field(X, Y, rho, ang) = 원판 안 밝기 차이(회색 단계 · 판 mm 격자 배열) · 원판 밖은 0(경계는 화소 반 칸 안티에일리어스)."""
+    pp, mg = geo.RECT_PPMM, geo.RECT_MARGIN_MM
+    n = int(round((SYN_S + 2 * mg) * pp))
+    rng = np.random.default_rng(11)
+    tex = np.zeros((n, n), np.float32)                                  # 판의 결: 얼룩 + 한 방향으로 쓸린 무늬(정렬이 맞을 거리)
+    for _ in range(40):
+        c = rng.uniform(0, n, 2)
+        cv2.circle(tex, (int(c[0]), int(c[1])), int(rng.uniform(30, 120)), float(rng.uniform(-3, 3)), -1, cv2.LINE_AA)
+    tex = cv2.GaussianBlur(tex, (0, 0), 4.0)
+    grain = cv2.GaussianBlur(rng.normal(0.0, 1.0, (n, n)).astype(np.float32), (0, 0), sigmaX=8.0, sigmaY=0.7)
+    tex += grain * (3.0 / float(grain.std()))
+    base = 150.0 + tex
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    X, Y = xx / pp - mg, yy / pp - mg
+    rho = np.hypot(X - SYN_C[0], Y - SYN_C[1])
+    ang = np.degrees(np.arctan2(Y - SYN_C[1], X - SYN_C[0]))
+    a = np.clip((r_mm - rho) * pp + 0.5, 0.0, 1.0)
+    cur = base + a * field(X, Y, rho, ang)
+    out = []
+    for img in (cur, base):
+        im = img[:, :, None] + rng.normal(0.0, 1.2, (n, n, 3)).astype(np.float32)
+        out.append(np.clip(im, 0, 255).astype(np.uint8))
+    return out[0], out[1]
+
+
+def _syn_find(field, r_mm=50.0):
+    cur, emp = _syn_pair(field, r_mm)
+    res = find_mod.find_samples(cur, emp, geo.RECT_PPMM, geo.RECT_MARGIN_MM, wafer={"d_mm": 100.0, "tol_mm": 4.0})
+    assert res["path"] == "빈 판 비교", res["notes"]
+    return res
+
+
+def _syn_ok(res):
+    wf = res["wafer"]
+    assert wf is not None, "웨이퍼를 찾아야 한다: %s" % res["notes"]
+    assert math.hypot(wf["center"][0] - SYN_C[0], wf["center"][1] - SYN_C[1]) <= 1.0, wf
+    assert wf["d_mm"] == 100.0 and abs(wf["d_fit_mm"] - 100.0) <= 4.0, wf
+    assert not any("웨이퍼 인식 실패" in n for n in res["notes"]), res["notes"]
+
+
+def test_syn_rim_contrast_cos():
+    """a. 테두리 밝기가 cos 처럼 변해 두 곳(위 · 아래)에서 대비 0 · 한쪽은 어둡고 반대쪽은 밝음 → 인식 · 가운데 ±1 mm."""
+    _syn_ok(_syn_find(lambda X, Y, rho, ang: SYN_TINT * (X - SYN_C[0]) / 50.0))
+
+
+def test_syn_rim_arc_invisible():
+    """b. 테두리 50° 호가 판과 같은 밝기(가장자리 4 mm 띠) → 인식 · 가운데 ±1 mm."""
+    def f(X, Y, rho, ang):
+        gap = (np.abs(((ang - 60.0) + 180.0) % 360.0 - 180.0) <= 25.0) & (rho > 46.0)
+        return np.where(gap, 0.0, SYN_TINT)
+    _syn_ok(_syn_find(f))
+
+
+def test_syn_reflection_blob_inside():
+    """c. 안쪽에 큰 반사 덩어리(44 × 28 mm 타원 · 판보다 밝음) → 인식 · 가운데 ±1 mm."""
+    def f(X, Y, rho, ang):
+        blob = ((X - (SYN_C[0] - 8.0)) / 22.0) ** 2 + ((Y - (SYN_C[1] + 10.0)) / 14.0) ** 2 <= 1.0
+        return np.where(blob, 25.0, SYN_TINT)
+    _syn_ok(_syn_find(f))
+
+
+def test_syn_half_rim_faint_fails():
+    """d. 테두리 절반의 대비가 0.15 배 → 인식 안 함 · 알림 "웨이퍼 인식 실패 · 테두리 일부만 보임 (덮음 n %)"."""
+    res = _syn_find(lambda X, Y, rho, ang: np.where(Y < SYN_C[1], SYN_TINT, 0.15 * SYN_TINT))
+    assert res["wafer"] is None, res["wafer"]
+    assert any("웨이퍼 인식 실패" in n and "테두리 일부만" in n for n in res["notes"]), res["notes"]
+
+
+def test_syn_wrong_diameter_fails():
+    """e. 지름 76 원판 → 인식 안 함 · 알림 "웨이퍼 인식 실패 · 지름 n mm (설정 100 mm)"."""
+    res = _syn_find(lambda X, Y, rho, ang: np.full_like(X, SYN_TINT), r_mm=38.0)
+    assert res["wafer"] is None, res["wafer"]
+    msg = [n for n in res["notes"] if "웨이퍼 인식 실패" in n]
+    assert msg and "지름" in msg[0] and "설정 100 mm" in msg[0], res["notes"]
+    m = re.search(r"지름 ([0-9.]+) mm", msg[0])
+    assert m and abs(float(m.group(1)) - 76.0) <= 4.0, msg
 
 
 def test_auto_grid_layout(ready_ctrl):

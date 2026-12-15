@@ -375,14 +375,21 @@ firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 �
   `view_shift_warn_mm`(1 mm · 0 = 끔) 넘으면 알림 `view_shift`(주의 · 닫기 가능) "사진 2.6 mm 밀림 · 샘플 좌표 어긋날 수 있음 · 카메라 · 판 확인" + warn 로그 · 아니면 지움 ·
   `find_info.shift`. 좌표는 고치지 않는다(빈 판 사진과 2 분 뒤 사진이 2.5 mm 밀린 일 - 예전엔 detail 로그 한 줄뿐).
   **4인치 웨이퍼**(`wafer_detect` 켬 · `wafer_diam_mm` 100 · `wafer_diam_tol_mm` 4 · `wafer_edge_mm` 5 · `wafer_gap_long_mm` 2 · `wafer_gap_short_mm` 4):
-  `refdiff.detect_crop` 이 버리는 큰 덩어리만 `wafer_circles`(구멍 메움 → 바깥 윤곽 → 원 최소제곱 · 벗어난 점 빼고 다시 → d 봉우리로 반지름 · 잔차 중앙값 ≤ 지름의 1 % · `ref_edge_k` 안 씀) →
-  `find.pick_wafer`(지름 ± 허용 · 가운데가 판 안 · 원 안 · 테두리 조각은 버림 · 밖 조각은 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시") · 반환 "wafer" · 로그 "웨이퍼 인식 · 지름 · 잔차".
+  `refdiff.wafer_circles`(판 사각형 안 차이 마스크 d > ref_seed 화소 전체 · 조각 경로의 마스크 · 후보 · 결과는 그대로): RANSAC(세 화소 원 `WAFER_TRIES` 4000번 · 씨앗 `WAFER_SEED` 고정 ·
+  반지름이 (지름 ± 허용)/2 인 것만 · 점수 = 둘레 ± `WAFER_BAND_MM` 1.5 mm 화소의 d 합 · `WAFER_SAMPLE_N` 5000 화소로 솎아 셈) → 띠 화소로 d 가중 최소제곱 3번 →
+  덮음 = 72 칸(5°) 중 띠 화소가 (칸 호 길이 × 0.5) 이상인 칸 비율 · 맞춘 지름 = 띠에서 마스크 비율이 최대의 절반 이상인 바깥 끝(d 는 원판 경계 바로 안쪽 띠에 선다) ·
+  통과 = 지름 ± 허용 · 덮음 ≥ `WAFER_COVER_MIN` 0.6 · 띠 d 합 ≥ `WAFER_SUM_K` 2 × ref_seed × 둘레 · 잔차는 기록만. 못 통과하면 지름 0.4 ~ 1.6 배로 한 번 더(둘레를 다 덮으면 까닭 = 지름) ·
+  덮음 < `WAFER_CAND_COVER` 0.4 면 후보 없음(조각 여러 개를 지나는 우연한 원 - 알림 안 냄) →
+  `find.pick_wafer`(가운데가 판 안 · 가운데 = 맞춘 원 · **반지름 = 설정 지름 / 2**(격자 · 가장자리 여유 원 · 화면 · 기록) · 맞춘 지름 `d_fit_mm` · `cover` 는 확인 · 로그 · run.json wafer 에만 ·
+  원 안 · 테두리 조각은 버림 · 밖 조각은 "웨이퍼 · 조각 같이 놓임 · 조각 n개 무시") · 반환 "wafer" · 로그 "웨이퍼 인식 · 지름 99.4 mm (설정 100 mm) · 덮음 92 %".
+  인식 켬 · 웨이퍼 없음 · (후보가 있었거나 큰 덩어리) → 알림 "웨이퍼 인식 실패 · <지름 74.6 mm (설정 100 mm) | 테두리 일부만 보임 (덮음 53 %) | 테두리 차이 약함 | 원 둘레 못 찾음 | 가운데가 판 사각형 밖> · [측정 점 편집]으로 직접 배치 가능".
+  지름 설정을 바꾸면 원 · 가장자리 여유 원은 바로(가운데 그대로) · 고치지 않은 격자는 다시(`WAFER_GRID_KEYS` 에 wafer_diam_mm).
   빈 판 정렬 실패(사진 한 장)면 인식 안 함 · 큰 덩어리가 있으면 "빈 판 정렬 실패 · 웨이퍼 인식 불가 · 측정 점 직접 배치 가능". 조각 결과는 그대로(켜도 같은 사진이면 같은 조각).
   **측정 점**(`prep._wafer_grid` · 샘플 dict 와 같은 키 + `spot` {kind grid|manual, r, c, rel [X 오른쪽 · Y 안쪽 mm]}): 간격 = 핀 크기 + 틈 · 가운데 칸 = 웨이퍼 가운데 · 핀 사각형 네 꼭짓점이 반지름 − 여유 안 · 판 안 ·
   `sample_number_start` 구석부터 지그재그 · 이름 "<묶음>-r03c05" / "<묶음>-m01" · pin_place 안 씀. 명령 `wafer_fill` · `spot_add` · `spot_move` · `spot_remove` · `spots_clear`(측정 중 거절 · 판 밖 · 겹침 · 가장자리 여유 밖 ·
   측정한 점 거절 · id 는 최대 + 1). 핀 · 틈 설정이 바뀌면 고치지 않은 격자만 다시 만들고 아니면 알림 `spots`. state `wafer` · run.json `wafer`(center · d_mm · pin_mm · long_rel) · 샘플 `spot` ·
-  summary.csv 끝 "웨이퍼 X(mm) · 웨이퍼 Y(mm) · 줄 · 칸"(웨이퍼 측정만). 화면: 자동 측정 판 사진(원 · 여유 원 점선 · 핀 사각형 · 보고 있는 점 이름만 사진 밖 띠) · [측정 점 편집](zoomView) · 측정 결과 [웨이퍼 지도].
-  시험 `tests/test_wafer.py`(가짜 세계 `World.place_wafer`).
+  summary.csv 끝 "웨이퍼 X(mm) · 웨이퍼 Y(mm) · 줄 · 칸"(웨이퍼 측정만). 화면: 자동 측정 판 사진(원 · 여유 원 점선 · 핀 사각형 · 보고 있는 점 이름만 사진 밖 띠) · [측정 점 편집](zoomView) · 측정 결과 [웨이퍼 지도](값 = 전이 온도 · 시작 온도 저항 · 기록 평균 저항 - 기록 모드 기록은 이것이 처음 · svg viewBox 그대로 창 높이에 맞춰 줄임 `.wmap-svg`).
+  시험 `tests/test_wafer.py`(가짜 세계 `World.place_wafer` · 테두리 끊김 · 반사 · 반쪽 흐림 · 지름 76 은 합성 사진 `_syn_pair`).
   **이동 뒤 사진은 화면이 멈춘 뒤에**(`Prep.settled` 한 함수 - 마커 등록 · 위치 확인 · 촬영 · 빈 판 · 재촬영 · 초점 찾기): `cam_settle_wait_s`(1 s) 기다림 →
   연속 새 프레임 두 장(가로 320 회색)의 평균 차이 ≤ `cam_still_diff` 가 될 때까지 → `cam_still_timeout_s`(8 s) 안에 안 멈추면 거절 "카메라 화면 안정 안 됨".
   초점 찾기는 초점 값을 바꾼 뒤에도 같은 방법(focus_settle_s 기다림 + 화면 멈춤). 까닭: 4080×3060 MJPG(DSHOW) 프레임이 실제보다 늦어 `fresh_frame` 이 두 장만 버리면

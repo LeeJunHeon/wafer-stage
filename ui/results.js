@@ -180,25 +180,34 @@ async function saveResultPng() {
   } catch (e) { toast("이미지 저장 실패"); }
 }
 
-/* ---- [웨이퍼 지도]: 측정 점마다 핀 사각형을 값으로 채운다(가열 전이 온도 · 냉각 전이 온도 · 시작 온도 저항). 색은 옅음 → 진함 한 가지 ·
-   값 없음 = 회색 테두리만. 색 막대 · 축 제목 · 눈금은 그림 밖 · 그림 안에는 글 없음 · 점에 마우스를 올리면 이름과 값 ---- */
-const WMAP_VALS = [["t_heat", "가열 전이 온도", "°C"], ["t_cool", "냉각 전이 온도", "°C"], ["r_start", "시작 온도 저항", "Ω"]];
+/* ---- [웨이퍼 지도]: 측정 점마다 핀 사각형을 값으로 채운다(가열 전이 온도 · 냉각 전이 온도 · 시작 온도 저항 · 기록 평균 저항). 색은 옅음 → 진함 한 가지 ·
+   값 없음 = 회색 테두리만. 색 막대 · 축 제목 · 눈금은 그림 밖 · 그림 안에는 글 없음 · 점에 마우스를 올리면 이름과 값.
+   그림은 viewBox 그대로 창 크기에 맞춰 줄인다(app.css .wmap-svg - 1210 × 655 에서 아래가 잘렸다) · 기록 모드 기록(sum 에 hold 만)은 기록 평균 저항이 처음 값 ---- */
+const WMAP_VALS = [["t_heat", "가열 전이 온도", "°C"], ["t_cool", "냉각 전이 온도", "°C"], ["r_start", "시작 온도 저항", "Ω"], ["r_hold", "기록 평균 저항", "Ω"]];
+const WMAP_LOG = { r_start: true, r_hold: true };
+function wmapRaw(x, key) {                                      // 점 하나의 값(없으면 null)
+  const sm = x.sum || {};
+  return key === "r_hold" ? (sm.hold || {}).r_mean : sm[key];
+}
 const WMAP_LO = [232, 240, 251], WMAP_HI = [11, 58, 117];
 function wmapColor(f) { const c = WMAP_LO.map((a, i) => Math.round(a + (WMAP_HI[i] - a) * f)); return "rgb(" + c.join(",") + ")"; }
 function openWaferMap() {
   const rec = rs.rec;
   if (!rec || !rec.wafer) return;
-  const st = { key: "t_heat" };
-  const sel = tk(h("select", { onchange: () => { st.key = sel.value; draw(); } }, ...WMAP_VALS.map(([k, n]) => h("option", { value: k, text: n }))), "rs.wmapVal");
+  const spots = rec.samples.filter((x) => x.spot && x.spot.rel);
+  const holdOnly = spots.some((x) => x.sum && x.sum.hold) && !spots.some((x) => ["t_heat", "t_cool", "r_start"].some((k) => wmapRaw(x, k) != null));
+  const st = { key: holdOnly ? "r_hold" : "t_heat" };
+  const sel = tk(h("select", { onchange: () => { st.key = sel.value; draw(); } }, ...WMAP_VALS.map(([k, n]) => h("option", { value: k, text: n, selected: k === st.key }))), "rs.wmapVal");
+  sel.value = st.key;
   const box = h("div", { class: "wmap" });
   const draw = () => {
     const [key, label, unit] = WMAP_VALS.find((v) => v[0] === st.key);
     const W = 560, H = 470, L = 64, T = 12, P = 400, CB = L + P + 28;           // 그림 400 × 400 · 왼쪽 눈금 · 축 제목 · 오른쪽 색 막대
     const d = Number(rec.wafer.d_mm) || 100, half = Math.ceil(d / 2 / 10) * 10 + 5, sc = P / (2 * half);
     const X = (x) => L + (x + half) * sc, Y = (y) => T + (half - y) * sc;      // 웨이퍼 기준 mm(+Y 안쪽 = 위)
-    const logv = key === "r_start";
-    const pts = rec.samples.filter((x) => x.spot && x.spot.rel);
-    const val = (x) => { const v = (x.sum || {})[key]; return v == null || !isFinite(v) || (logv && v <= 0) ? null : logv ? Math.log10(v) : v; };
+    const logv = !!WMAP_LOG[key];
+    const pts = spots;
+    const val = (x) => { const v = wmapRaw(x, key); return v == null || !isFinite(v) || (logv && v <= 0) ? null : logv ? Math.log10(v) : v; };
     const vs = pts.map(val).filter((v) => v != null);
     let lo = vs.length ? Math.min(...vs) : 0, hi = vs.length ? Math.max(...vs) : 1;
     if (hi - lo < 1e-9) { lo -= 0.5; hi += 0.5; }
