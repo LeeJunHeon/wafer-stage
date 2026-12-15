@@ -58,8 +58,8 @@ from app.devices import meters
 from app.jobs import analysis
 from app.devices.stage import FW_NEED, SYNC_NAMES, SYNCS, TIMINGS, TIMING_NAMES
 from app.jobs import heater as heater_mod
-from app.jobs.heater import LineControl, RelayHeater, Stall
-from app.safety import Rejected
+from app.jobs.heater import LineControl, RelayHeater, Stall, make_heater
+from app.safety import Rejected, TecError
 from app.state import ALARM, NOTICE
 
 PRECOOL, HEAT, HOLD, COOL, SETTLE, COMPARE, STEP, BEAT, SWEEP, PHASE_SCAN, TRIM = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
@@ -68,6 +68,9 @@ PHASES = ("예비 냉각", "가열", "유지", "냉각", "안정", "비교", "�
 # (가열 · 냉각 요약은 이 단계 점을 쓰지 않는다)
 DONE, STOPPED, ESTOPPED, ABORTED = "완료", "정지", "비상정지", "중단"
 CSV_HEADER = ("시각", "경과(s)", "단계", "온도(°C)", "목표(°C)", "열선 출력(%)", "출력 방식", "송풍", "쿨러")
+CSV_HEADER_TEC = CSV_HEADER + ("극성", "TEC 전압(V)")      # 가열 장치 TEC 시험의 temp.csv(열선 출력 = TEC 출력 % · 부호 있음 · 송풍 = 출력 켜짐 · 출력 방식 = "TEC")
+TEC_ONLY_NO = "히트건 전용 · 가열 장치 TEC"                 # TEC 에서 거절하는 시험(히트건 맞추기 · 박자 시험 · 위상 찾기 · 박자 보정 - 스테이션 · 펌웨어 열선 출력 전용)
+TEC_MODES = ("test", "max", "env")
 COND_KEYS = ("run_start_c", "run_heater_off_c", "run_cool_end_c", "run_heat_mode", "run_point_step_c", "cool_rate_separate",
              "run_heat_hold_s", "run_fan_during_cool", "run_stall_s", "run_stall_c", "run_phase_limit_s",
              "temp_test_coolers", "temp_test_interval_s", "temp_test_mark_c", "temp_test_precool", "temp_step_s",
@@ -77,7 +80,9 @@ COND_KEYS = ("run_start_c", "run_heater_off_c", "run_cool_end_c", "run_heat_mode
              "heat_model_k", "heat_model_tau_s", "heat_model_theta_s", "reversal_c",
              "heater_out_mode", "heater_pwm_period_ms", "heater_slot_ms", "heater_timing", "temp_beat_pct", "temp_beat_s",
              "run_rate_by", "run_heat_time_s", "run_cool_time_s", "temp_sweep_s", "temp_sweep_hold_s",
-             "heater_sync", "heater_phase_off", "heater_trim_ppm", "temp_phase_s", "temp_trim_s", "temp_settle_s", "heater_rotate_pm")
+             "heater_sync", "heater_phase_off", "heater_trim_ppm", "temp_phase_s", "temp_trim_s", "temp_settle_s", "heater_rotate_pm",
+             "heat_source", "tec_max_c", "tec_max_volt", "tec_cool_use", "tec_cool_max_pct", "tec_precool_pct", "tec_flip_pct", "tec_flip_min_s", "tec_flip_wait_s",
+             "tec_off_ramp_v_s", "tec_polarity_mode", "tec_curve", "tec_model_k", "tec_model_tau_s", "tec_model_theta_s")
 MODES = {"test": "온도 시험", "tune": "히트건 맞추기", "max": "최대 속도 재기", "beat": "박자 시험", "env": "환경 맞추기",
          "phase": "위상 찾기", "trim": "박자 보정"}
 FOLDER_TAIL = {"test": "", "tune": "_맞추기", "max": "_최대속도", "beat": "_박자", "env": "_환경", "phase": "_위상", "trim": "_보정"}
@@ -468,7 +473,13 @@ def summary_lines(cd, res, result, started, notes):
     L.append("냉각 중 송풍 %s · 예비 냉각 %s · 쿨러 %s" % ("켬" if cd["run_fan_during_cool"] else "끔", "켬" if cd["temp_test_precool"] else "끔",
                                                   " · ".join("R%d" % n for n in cd["temp_test_coolers"]) or "없음"))
     L.append("냉각 정체 %g s · %g °C · 한 단계 한도 %g s · 읽기 간격 %g s" % (cd["run_stall_s"], cd["run_stall_c"], cd["run_phase_limit_s"], cd["temp_test_interval_s"]))
-    L.append("차단 온도 %g °C · 열선 연속 최대 %g s · 열선 후 송풍 %g s · 열선 끈 뒤 송풍 %g s" % (cd["heater_max_c"], cd["heater_max_on_s"], cd["heater_start_gap_s"], cd["heater_fan_after_s"]))
+    if config_mod.is_tec(cd):                                       # 가열 장치 TEC: 차단 온도 · 최대 전압 · 극성(히트건 줄 대신)
+        L.append("가열 장치 · TEC · 최대 %g V · 냉각 극성 %s · 극성 전환 %s" % (
+            cd["tec_max_volt"], "최대 %d %%" % int(cd["tec_cool_max_pct"]) if cd["tec_cool_use"] and cd["tec_polarity_mode"] != "none" else "안 씀",
+            {"linx": "LINX 보드", "relay": "Mega 릴레이", "none": "고정"}.get(cd["tec_polarity_mode"], cd["tec_polarity_mode"])))
+        L.append("차단 온도 %g °C · 연속 최대 %g s" % (cd["tec_max_c"], cd["heater_max_on_s"]))
+    else:
+        L.append("차단 온도 %g °C · 열선 연속 최대 %g s · 열선 후 송풍 %g s · 열선 끈 뒤 송풍 %g s" % (cd["heater_max_c"], cd["heater_max_on_s"], cd["heater_start_gap_s"], cd["heater_fan_after_s"]))
     if res.get("sweep") is not None:                                # [환경 맞추기]: 훑기 결과 뒤에 확인 시험의 절들이 [시작] 과 같은 모양으로 이어진다
         L.append("훑기 올림 시간 %g s · 꼭대기 유지 %g s" % (cd["temp_sweep_s"], cd["temp_sweep_hold_s"]))
         L += sweep_lines(res["sweep"], cd)
@@ -687,7 +698,8 @@ def _nice(x):
 class TempTest:
     def __init__(self, ctrl):
         self.c = ctrl
-        self.heater = RelayHeater(ctrl)
+        self.heater = RelayHeater(ctrl)                             # 시작 때 가열 장치(heat_source)에 맞게 다시 만든다(make_heater)
+        self._end_kind = None                                       # 시험이 끝난 까닭(done · stop · estop · abort) - 정리가 TEC 를 내릴지 바로 끌지 정한다
         self._lock = threading.Lock()
         self._busy = False
         self._th = None
@@ -737,7 +749,12 @@ class TempTest:
             return "접촉 탐색 중 실행 불가"
         if not c.stage.connected:
             return "스테이지 연결 필요"
-        if not c.stage.heat_capable:
+        tec = c.tec_mode()
+        if tec:
+            why = c.tec_problem()                                   # 전원 장치 · 극성 장치
+            if why:
+                return why
+        elif not c.stage.heat_capable:
             return FW_NEED
         if c.k2110 is None or not c.k2110.is_open:
             return "온도계 연결 필요"
@@ -746,7 +763,10 @@ class TempTest:
             return why
         if c._heater_on() or c._heater_starting or c.heater_fan_pending():
             return "히트건 끈 뒤 시작"
-        if any(r is True for r in c.stage.relays):
+        if tec and c.tec_out():
+            return "TEC 끈 뒤 시작"
+        skip = set(c._tec_relays())                                 # TEC 극성 릴레이는 극성에 따라 켜져 있을 수 있다
+        if any(r is True and (i + 1) not in skip for i, r in enumerate(c.stage.relays)):
             return "쿨러 끈 뒤 시작"
         return ""
 
@@ -760,21 +780,27 @@ class TempTest:
             with self._lock:
                 if self._busy:
                     raise Rejected("이미 온도 시험 중")
+                tec = c.tec_mode()
+                if tec and mode not in TEC_MODES:                   # 히트건 맞추기 · 박자 시험 · 위상 찾기 · 박자 보정은 스테이션 · 펌웨어 열선 출력 전용
+                    raise Rejected(TEC_ONLY_NO)
                 why = self.block_reason()
                 if why:
                     raise Rejected(why)
-                bad = config_mod.heat_problems(c.cfg.values) + config_mod.temptest_problems(c.cfg.values)
+                cd0 = config_mod.heat_cd(c.cfg.values)              # TEC 면 TEC 표 · 모델로 검사
+                bad = config_mod.heat_problems(cd0) + config_mod.temptest_problems(cd0)
                 if bad:
                     raise Rejected(bad[0])
                 src = c.cfg["heater_sync"]
-                if mode == "phase" and src == "none":
-                    raise Rejected("전원 맞춤 기준 없음 · 설정에서 영점 모듈 또는 전선 선택")
-                if mode in ("trim", "beat") and src != "none":
-                    raise Rejected(NO_SYNC_ONLY)
-                why = c.sync_problem()                              # 기준을 골랐는데 잠기지 않았다
-                if why:
-                    raise Rejected(why)
-                self.cond = {k: c.cfg[k] for k in COND_KEYS}
+                if not tec:
+                    if mode == "phase" and src == "none":
+                        raise Rejected("전원 맞춤 기준 없음 · 설정에서 영점 모듈 또는 전선 선택")
+                    if mode in ("trim", "beat") and src != "none":
+                        raise Rejected(NO_SYNC_ONLY)
+                    why = c.sync_problem()                          # 기준을 골랐는데 잠기지 않았다
+                    if why:
+                        raise Rejected(why)
+                self.cond = config_mod.heat_cd({k: c.cfg[k] for k in COND_KEYS})
+                self.heater = make_heater(c)
                 self.mode = mode
                 self.started = time.time()
                 self._open_folder()
@@ -783,9 +809,9 @@ class TempTest:
                 self.phase, self.result, self.last_T, self.sp, self._miss = PRECOOL, "", None, None, 0
                 self.model, self.speed, self.tune, self.beat, self.sweep, self.step_text = None, None, None, None, None, ""
                 self.phase_scan, self.trim_fit, self._sync_noted = None, None, False
-                if c.stage.heat_capable:
+                if c.stage.heat_capable and not tec:
                     c.heater_method_restore()                       # 설정의 출력 방식으로 시작(맞추기는 안에서 바꾼다)
-                self.method0 = c.stage.method_text()
+                self.method0 = ("TEC · 최대 %g V" % float(c.cfg["tec_max_volt"])) if tec else c.stage.method_text()
                 self.coolers = [int(n) for n in self.cond["temp_test_coolers"]]
                 self._stop = self._estop = False
                 self.t0 = c.clock()
@@ -845,7 +871,7 @@ class TempTest:
             else:
                 raise OSError("폴더 이름 중복")
             self._f = open(p / "temp.csv", "w", encoding="utf-8-sig", newline="")
-            self._f.write(",".join(CSV_HEADER) + "\r\n")
+            self._f.write(",".join(CSV_HEADER_TEC if self.heater.is_tec else CSV_HEADER) + "\r\n")
             self._f.flush()
         except OSError as e:
             raise Rejected("저장 폴더 생성 실패 · %s" % str(e)[:50])
@@ -855,13 +881,21 @@ class TempTest:
         c = self.c
         now = c.clock()
         t = now - self.t0
-        pct, fan = c.heater_pct(), 1 if c._fan_on() else 0
+        tec = self.heater.is_tec
+        if tec:                                                     # TEC: 부호 있는 출력 % · 송풍 칸 = 출력 켜짐 · 끝에 극성 · 보낸 전압
+            pct, fan, meth = self.heater.pct, 1 if self.heater.is_on else 0, "TEC"
+        else:
+            pct, fan, meth = c.heater_pct(), 1 if c._fan_on() else 0, None
         on = [n for n in self.coolers if c._relay_is_on(n)]
         ph = self.phase
         lt = time.localtime()
-        row = "%s.%d,%.2f,%s,%.3f,%s,%.1f,%s,%d,%s\r\n" % (time.strftime("%H:%M:%S", lt), int((time.time() % 1) * 10), t, PHASES[ph], T,
-                                                           "" if sp is None else "%.3f" % sp, pct, c.stage.method_text(beat=ph == BEAT), fan,
-                                                           " ".join("R%d" % n for n in on))
+        row = "%s.%d,%.2f,%s,%.3f,%s,%.1f,%s,%d,%s" % (time.strftime("%H:%M:%S", lt), int((time.time() % 1) * 10), t, PHASES[ph], T,
+                                                     "" if sp is None else "%.3f" % sp, pct, meth if tec else c.stage.method_text(beat=ph == BEAT), fan,
+                                                     " ".join("R%d" % n for n in on))
+        if tec:
+            tv = c._tec_view()
+            row += ",%s,%.3f" % ("" if tv["polarity"] is None else tv["polarity_text"], tv["volt_set"])
+        row += "\r\n"
         try:
             self._f.write(row)
             self._f.flush()
@@ -902,7 +936,7 @@ class TempTest:
         c = self.c
         try:
             row = index_row(self.cond, res, self.mode, self.result, self.started, self.folder.name, self.method0,
-                            heater_mod.ThermalModel(self.cond).text(), self.notes)
+                            ("TEC · " if config_mod.is_tec(self.cond) else "") + heater_mod.ThermalModel(self.cond).text(), self.notes)
             moved = write_index(self.folder.parent, row)
             if moved:
                 c.logs.app("온도 시험 index.csv 머리글 바뀜 · 예전 파일 %s 로 옮김" % moved)
@@ -940,6 +974,7 @@ class TempTest:
             c.logs.exc("온도 시험")
         finally:
             self.feeding = False
+            self._end_kind = kind
             self._cleanup()
             self.result = {"done": DONE, "stop": STOPPED, "estop": ESTOPPED}.get(kind) or "%s · %s" % (ABORTED, text)
             try:
@@ -1043,7 +1078,7 @@ class TempTest:
             if model:
                 mk = {"heat_model_k": model["K"], "heat_model_tau_s": model["tau"], "heat_model_theta_s": model["theta"]}
                 try:
-                    c.cfg.checked(mk)                               # 설정 범위 밖이면 열 모델만 빼고 저장
+                    c.cfg.checked(config_mod.heat_save_keys(mk, self.cond))     # 설정 범위 밖이면 열 모델만 빼고 저장
                     kw.update(mk)
                     what.append("열 모델")
                 except config_mod.ConfigError as e:
@@ -1051,11 +1086,12 @@ class TempTest:
             else:
                 self.notes.append("열 모델 맞추기 실패 · 표만 저장")
         if kw:
-            c._remember(**kw)                                       # 장비 값 - 코드 기본값에도 옮기면 GitHub 로 관리된다
             if "heat_curve" in kw:
                 self.heater.q = 1.0
                 if "heat_model_k" in kw:
                     c.state.clear_alarm("heat_model")
+            kw = config_mod.heat_save_keys(kw, self.cond)           # TEC 면 tec_curve · tec_model_* 에(히트건 키는 건드리지 않는다)
+            c._remember(**kw)                                       # 장비 값 - 코드 기본값에도 옮기면 GitHub 로 관리된다
         return kw, what
 
     def _coolers_on(self, g):
@@ -1083,7 +1119,7 @@ class TempTest:
             self.heater.on()
         except Rejected as e:
             self._check(g)
-            raise _End("abort", "히트건 켜기 실패 · %s" % e)
+            raise _End("abort", "%s 켜기 실패 · %s" % ("TEC" if self.heater.is_tec else "히트건", e))
         self._elog(c.clock(), self.heater.pct)
         self._power(g, 0)                                           # 유지 중이면 Controller 가 기억했다가 끝날 때 적용
         self._hold_for(g, trips0, until=lambda: c.boot_left() <= 0)
@@ -1100,10 +1136,37 @@ class TempTest:
         if cd["temp_test_precool"]:
             stalled = False
             if T is None or T > start_c:
-                T, stalled = self._cool_loop(g, start_c)
+                cool = self._tec_cool()
+                if cool:                                            # TEC: 냉각 극성 −tec_precool_pct 로 식힌 뒤 0 V
+                    self._polarity(g, "cool")
+                    self._power(g, -float(cd["tec_precool_pct"]))
+                try:
+                    T, stalled = self._cool_loop(g, start_c)
+                finally:
+                    if cool and self.heater.is_on:
+                        self._power(g, 0)
             self.ev["pre"] = {"s": round(c.clock() - t_pre, 1), "T": None if T is None else round(T, 2), "stalled": stalled}
             if stalled:                                             # 시작 온도까지 못 식혔다 - 가열하지 않는다(자동 측정과 같은 규칙)
                 raise _End("abort", "시작 온도 미도달 · 현재 %.1f °C" % T)
+
+    def _tec_cool(self):
+        """TEC 냉각 극성을 쓰는가(TEC · tec_cool_use · 극성 전환 방식이 고정 아님)."""
+        h = self.heater
+        return bool(h.is_tec and h.can_cool and self.cond.get("tec_cool_use", True))
+
+    def _cool_umin(self):
+        """냉각 목표선의 출력 아래 한계: TEC 냉각 극성이면 −tec_cool_max_pct · 그 밖은 0."""
+        return -float(self.cond.get("tec_cool_max_pct", 100)) if self._tec_cool() else 0.0
+
+    def _polarity(self, g, which):
+        """TEC 단계 시작의 명시 전환(0 V 에서 · 최소 간격 무시). 히트건이면 아무 일 없음."""
+        if not self.heater.is_tec:
+            return
+        try:
+            self.heater.polarity(which)
+        except Rejected as e:
+            self._check(g)
+            raise _End("abort", "TEC 극성 전환 실패 · %s" % e)
 
     def _heat_begin(self, g):
         """가열 시작(히트건은 스테이션 켜기에서 이미 켜져 있다): 그 순간 온도 = 가열 시작 온도. 반환 (시각, 온도)."""
@@ -1115,6 +1178,7 @@ class TempTest:
             T0 = self.last_T
         if T0 is None:
             raise _End("abort", "온도 측정 실패 · 열전대 확인 필요")
+        self._polarity(g, "heat")
         t_heat = c.clock()
         self.ev.update(t_heat=round(t_heat - self.t0, 3), T0=round(T0, 3))
         self._elog(t_heat, self.heater.pct)
@@ -1125,7 +1189,7 @@ class TempTest:
             self.heater.power(pct)
         except Rejected as e:
             self._check(g)
-            raise _End("abort", "열선 출력 거절 · %s" % e)
+            raise _End("abort", "%s 출력 거절 · %s" % ("TEC" if self.heater.is_tec else "열선", e))
         self._elog(self.c.clock(), self.heater.pct)
 
     def _run(self, g):
@@ -1160,8 +1224,8 @@ class TempTest:
             self.ev["q_cool0"] = round(self.heater.q, 3)
             s0 = config_mod.heat_rate_c_min(cd, IV) / 60.0 if cd["run_heat_mode"] == "ramp" and float(cd["run_heat_hold_s"]) <= 0 else 0.0   # 방향 전환: 바로 앞 가열 목표선의 기울기에서
             ctl = LineControl(self.heater, cd, self.last_T if self.last_T is not None else off_c, end_c, -1, now, config_mod.cool_rate_c_min(cd, IV),
-                              T_amb=T0, on_change=self._elog, slope0=s0)
-        elif not cd["run_fan_during_cool"]:
+                              T_amb=T0, on_change=self._elog, slope0=s0, u_min=self._cool_umin())
+        elif not cd["run_fan_during_cool"] and not self.heater.is_tec:     # TEC 자연 냉각은 출력을 켠 채 0 V
             self.heater.off()                                       # 송풍은 열선 끈 뒤 heater_fan_after_s 에 꺼진다
         self.phase = COOL
         _T, stalled = self._cool_loop(g, end_c, ctl=ctl, trips0=c.heater_trips)
@@ -1187,12 +1251,13 @@ class TempTest:
         trips0 = self._station_on(g)
         base, _T, _hit = self._flat_wait(g, trips0)
         sw["base_c"] = round(base, 2)
-        sw["method"] = c.stage.method_text()
+        sw["method"] = self.method0 if self.heater.is_tec else c.stage.method_text()
         t_lo, t_hi = self._sweep(g, trips0)
         self._env_fit(t_lo, t_hi)
         ceil = sw["ceil_c"]
         if ceil is None or ceil < off_c + ENV_CEIL_MIN_C:
-            raise _End("abort", "천장 %s °C · 가열 끝 온도 %g °C 에 못 미침 · 스테이션 설정 온도 올리기" % (_f(ceil), off_c))
+            raise _End("abort", "천장 %s °C · 가열 끝 온도 %g °C 에 못 미침 · %s" % (
+                _f(ceil), off_c, "TEC 최대 전압 · 전류 한도 확인" if self.heater.is_tec else "스테이션 설정 온도 올리기"))
         if ceil < off_c + ENV_CEIL_WARN_C:
             self.notes.append("천장 여유 %.1f °C · 가열 끝 근처에서 느려질 수 있음" % (ceil - off_c))
         t_pre = c.clock()
@@ -1246,7 +1311,7 @@ class TempTest:
         c, cd, sw = self.c, self.cond, self.sweep
         umax, up_s, hold_s = float(cd["heater_max_pct"]), float(cd["temp_sweep_s"]), float(cd["temp_sweep_hold_s"])
         rate = umax / up_s
-        cut_c = float(cd["heater_max_c"]) - TUNE_CUT_MARGIN_C
+        cut_c = config_mod.max_c(cd) - TUNE_CUT_MARGIN_C               # 그 가열 장치의 차단 온도
         limit = float(cd["run_phase_limit_s"])
         self.phase = SWEEP
         self.sp = None
@@ -1329,10 +1394,11 @@ class TempTest:
         model = {"K": round(K, 4), "tau": sw["tau"], "theta": sw["theta"], "err": sw["rms"]}
         kw, what = self._save_heat(curve, model)
         self.cond.update(kw)                                        # 뒤의 확인 시험이 새 표 · 열 모델을 쓴다
+        self.cond = config_mod.heat_cd(self.cond)                   # TEC: 저장은 tec_* · 제어는 heat_* 이름으로
         sw["saved"], sw["saved_text"] = True, " · ".join(what)
         self.notes.append("훑기 · 기준 %s °C · 천장 %s °C · τ %.0f s · %s 저장" % (_f(sw["base_c"]), _f(sw["ceil_c"]), sw["tau"], what[0]))
         c.logs.app("환경 맞추기 · 저장 %s · 기준 %s °C · 천장 %s °C · 표 %s · 열 모델 %s" % (
-            sw["saved_text"], _f(sw["base_c"]), _f(sw["ceil_c"]), config_mod.curve_text(curve), heater_mod.ThermalModel(c.cfg.values).text()))
+            sw["saved_text"], _f(sw["base_c"]), _f(sw["ceil_c"]), config_mod.curve_text(curve), heater_mod.ThermalModel(config_mod.heat_cd(c.cfg.values)).text()))
 
     def _env_fail(self, why):
         sw = self.sweep
@@ -1795,7 +1861,12 @@ class TempTest:
         self._power(g, 0)
         self.ev["t_heat_end"] = round(c.clock() - self.t0, 3)
         self.phase = COOL
+        if self._tec_cool():                                        # TEC: 냉각 극성 최대(−tec_cool_max_pct)
+            self._polarity(g, "cool")
+            self._power(g, -float(cd["tec_cool_max_pct"]))
         _T, stalled = self._cool_loop(g, end_c)
+        if self.heater.is_tec and self.heater.is_on:
+            self._power(g, 0)
         if stalled:
             self.notes.append("냉각 끝 온도 미도달 · 정체까지 기록")
 
@@ -1831,7 +1902,7 @@ class TempTest:
     def _tick(self, t_it):
         self.publish()
         c = self.c
-        if not self._sync_noted and self.mode != "phase" and c.sync_problem(refresh=False):     # 멈추지 않고 한 번만(위상 찾기는 줄마다 잠김을 적는다)
+        if not self._sync_noted and self.mode != "phase" and not self.heater.is_tec and c.sync_problem(refresh=False):     # 멈추지 않고 한 번만(위상 찾기는 줄마다 잠김을 적는다)
             self._sync_noted = True
             self.notes.append("전원 맞춤 풀림 · 경과 %.0f s" % (c.clock() - self.t0))
             c.logs.app("%s · 전원 맞춤 풀림 · %s" % (MODES[self.mode], c.stage.heat_sync), "warn")
@@ -1872,6 +1943,8 @@ class TempTest:
                 if ctl is not None:
                     try:
                         ctl.decide(T, sp, now)                      # 자동 측정과 같은 출력 % 제어
+                    except TecError as e:
+                        raise _End("abort", str(e))
                     except Rejected as e:
                         self._check(g)
                         raise _End("abort", "열선 출력 거절 · %s" % e)
@@ -1908,6 +1981,8 @@ class TempTest:
                 if ctl is not None:
                     try:
                         ctl.decide(T, sp, now)
+                    except TecError as e:
+                        raise _End("abort", str(e))
                     except Rejected as e:
                         self._check(g)
                         raise _End("abort", "열선 출력 거절 · %s" % e)
@@ -1934,12 +2009,17 @@ class TempTest:
         c = self.c
         self.sp = None
         try:
-            if c.stage.connected:
+            if self.heater.is_tec:                                  # TEC: 정상 끝 = 내림 · 정지 · 비상정지 · 중단 = 바로
+                if self._end_kind == "done":
+                    self.heater.off()
+                else:
+                    self.heater.off_now("온도 시험 %s" % {"stop": "정지", "estop": "비상정지"}.get(self._end_kind, "중단"))
+            elif c.stage.connected:
                 self.heater.off()
         except Rejected as e:
             c.state.alarm("heater_off_fail", "히트건 끄기 실패 · 전원 직접 차단 필요", ALARM)
             c.logs.app("온도 시험 뒤 히트건 끄기 실패 · %s" % e, "error")
-        if c.stage.connected and c.stage.heat_capable:
+        if c.stage.connected and c.stage.heat_capable and not self.heater.is_tec:
             try:
                 c.heater_method_restore()                           # 맞추기 · 박자 시험이 바꾼 출력 방식 · 박자를 설정값으로 되돌린다
                 j0 = (self.beat or {}).get("j0") if self.mode == "beat" else None
@@ -1969,13 +2049,14 @@ class TempTest:
                 "phase": None if self.phase is None else PHASES[self.phase],
                 "t": None if self.t0 is None or not self._busy else round(c.clock() - self.t0, 1),
                 "T": None if self.last_T is None else round(self.last_T, 2), "sp": None if self.sp is None else round(self.sp, 2),
-                "element": ht.get("element"), "fan": ht.get("fan"), "pct": ht.get("pct"),
+                "element": ht.get("element"), "fan": ht.get("fan"), "pct": (self.heater.pct if self.heater.is_tec else ht.get("pct")),
+                "source": "tec" if c.tec_mode() else "heatgun", "tec_only_no": TEC_ONLY_NO if c.tec_mode() else "",
                 "coolers": [n for n in self.coolers if c._relay_is_on(n)] if self._busy else [],
                 "result": self.result, "notes": list(self.notes), "folder": None if self.folder is None else str(self.folder),
                 "cond": dict(self.cond), "n": len(self.pts),
                 "summary": self._summary(),
                 "expect": config_mod.expect(cfg, IV),                                   # 지금 설정의 예상 점 수 · 시간(시작 전)
-                "model_text": heater_mod.ThermalModel(cfg).text(), "model_measured": heater_mod.ThermalModel(cfg).measured,
+                "model_text": heater_mod.ThermalModel(config_mod.heat_cd(cfg)).text(), "model_measured": heater_mod.ThermalModel(config_mod.heat_cd(cfg)).measured,
                 "speed_max": sp_max.get("rows"), "speed_t": sp_max.get("t"),
                 "step_text": self.step_text if self._busy else "", "tune": self.tune if self.mode == "tune" else None,
                 "beat": self.beat if self.mode == "beat" else None, "sweep": self.sweep if self.mode == "env" else None,

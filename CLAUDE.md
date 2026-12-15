@@ -15,7 +15,7 @@ app/state.py            화면에 보낼 상태 한 덩어리 + 경보 목록(al
 app/safety.py           안전 규칙의 판정(한 곳)
 app/control.py          명령 → 안전 규칙 → 장비. 서버 · 시험이 같이 쓰는 입구 run_command(name, args)
 app/server.py           FastAPI + WebSocket (127.0.0.1:8000)
-app/devices/            stage.py(아두이노 V12 · V11) · meters.py(K2110 · K2450) · camera.py(OpenCV)
+app/devices/            stage.py(아두이노 V12 · V11) · meters.py(K2110 · K2450) · camera.py(OpenCV) · psu.py(TEC 전원 장치 · 명령 틀) · linx.py(LINX 극성 보드 · 극성 한 곳 TecPolarity)
 app/geometry.py         좌표 변환(호모그래피) · 보정 사진 · 헤드 마커 찾기
 app/imgio.py            이미지 파일 읽기 · 쓰기 한 곳(바이트 + imdecode/imencode · 원자적 쓰기) - cv2.imread · cv2.imwrite 금지
 app/calib.py            초기 설정 단계에서 정한 값(calib/calib.json · calib/empty_plate.png)
@@ -27,7 +27,7 @@ app/jobs/               측정: run.py(순서 · 한계 · 가열 제어 · 정�
 app/results.py          측정 결과 탭: 저장된 기록 읽기 · 그림 저장 · NAS 다시 복사 · 폴더 열기
 ui/                     화면(빌드 없는 HTML · CSS · JS): core.js · tips.js(모든 조작의 말풍선 글 한 곳) · jog.js · graph.js · prep.js · manual.js(수동 제어 탭) · temptest.js(온도 시험 창) · measure.js · results.js · settings.js · app.js
 tests/                  pytest 빠른 시험(전체 2 분 안) · conftest.py(시험용 장비 · 시계 꽂기 · 초기 설정 값 넣기)
-tests/fakes/            시험용 장비(시험만 쓴다): world.py(세계 하나 · 배선) · fake_v11.py(V11 ~ V18 보드 - 기본 V18) · fake_visa.py(+ 열 모델) · fake_camera.py · fake_heatgun.py(인터락 · 출력 %)
+tests/fakes/            시험용 장비(시험만 쓴다): world.py(세계 하나 · 배선) · fake_v11.py(V11 ~ V18 보드 - 기본 V18) · fake_visa.py(+ 열 모델 · TEC 항 · 전원 장치 FakePsu) · fake_camera.py · fake_heatgun.py(인터락 · 출력 %) · fake_linx.py(LINX 보드)
 firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 돌리기 hpr). firmware/stage_v11/ ~ stage_v17/ 은 예전 것 그대로 둔다(고치지 않는다)
 ```
 - 데이터 폴더 기본값 `..\data_v3`. 경로는 pathlib. 측정 PC 는 Windows 11 + Python 3.12.
@@ -138,6 +138,32 @@ firmware/stage_v18/     펌웨어 V18(지금 쓰는 것 - V17 + 켜는 순간 �
   `plate_size_mm`(154) · `pin_long_axis`("y") · `slow_speed_pps` ·
   `heater_start_gap_s`(1 s) · `heater_fan_after_s`(30 s) · 열 모델(`heat_model_k` · `heat_model_tau_s` · `heat_model_theta_s` - [히트건 맞추기] 로 저장) ·
   `heater_lead_c` 3 °C · `run_heat_hold_s` 0.
+
+## 2-1. 가열 장치 선택 (heat_source: heatgun | tec)
+- 설정 `heat_source`("가열 장치" · 기본 heatgun · 자주 쓰는 설정). **heatgun 은 예전과 똑같다**(동작 · 기록 · 화면 · 시험 - TEC 칸 · 키는 tec 일 때만 붙는다).
+  바꾸기는 가열 장치가 쉬는 때만(`_heat_busy` - 측정 · 온도 시험 · 순회 · 히트건 켜짐 · 송풍 끄기 대기 · TEC 출력 켜짐 → "가열 장치 사용 중 · 끈 뒤 변경"). 히트건으로 바꾸면 TEC 장비를 닫는다.
+- **TEC 장비**(LabVIEW `K2110 and K2450 for VO2_20250703.vi` 기본값): 전원 장치 `tec_psu_addr` GPIB0::6::INSTR(`app/devices/psu.py TecPsu` · 모델 모름 → 명령 틀 `tec_cmd_*` · 빈 칸 = 안 보냄 ·
+  기본 SCPI · 전압은 언제나 0 ~ `tec_max_volt`(14 V)로 잘라 보냄 · 연결 때 이름 → 시작 명령 → 0 V → 출력 끔 → 전류 한도(`tec_max_a` > 0)) ·
+  극성 `tec_polarity_mode`: linx(옛 Uno · LINX 펌웨어 그대로 · `tec_linx_port` COM4 · `tec_linx_pin` 12 · `tec_linx_heat_high` HIGH = 가열 · 9600 · 열면 재시작 2 초 대기 → Sync ·
+  패킷 FF 길이 번호 명령 데이터 체크섬 - 12번 HIGH 번호 1 = FF 0A 00 01 00 41 01 0C 01 59 → FF 07 00 01 00 00 07 · 응답 없거나 틀리면 한 번 다시) /
+  relay(Mega `tec_polarity_relay` · `tec_relay_heat_on`) / none(가열만 · 냉각 요청은 0). 차단 릴레이 `tec_cut_relay`(0 = 없음 · 켤 때 켜고 끈 뒤 끔).
+  `blocked_ports` 는 스테이지용 - 극성 보드는 COM4 여도 연다(스테이지 포트와 같으면 거절). 장치 상태 `psu` · `tecpol`(초기 설정 1 · 상태줄 점 "TEC" 하나).
+- **Controller TEC 층**(`control.py` "TEC" 묶음 · `_heater_lock`): `tec_on`(극성 가열 → 차단 릴레이 → 0 V → 출력 켬) · `tec_power(pct)` 부호 있음(+ 가열 ≤ `heater_max_pct` · − 냉각 ≤ `tec_cool_max_pct` ·
+  냉각 안 씀이면 0 · 전압 = |pct| ÷ 100 × 최대 전압) · **극성은 0 V 에서만**(`_tec_flip`: 0 V → `tec_flip_wait_s` → 극성 → 대기 · 세대가 바뀌면 멈춤) ·
+  반대 극성은 |pct| ≥ `tec_flip_pct` 이고 마지막 전환에서 `tec_flip_min_s` 지난 뒤만(아니면 0 V) · 단계 시작 전환(`tec_set_polarity`)은 간격을 안 봄 ·
+  `tec_off`(정상 - `tec_off_ramp_v_s` 로 0 V 까지 → 출력 끔 → 차단 릴레이 끔 → 극성 가열) · `tec_off_urgent`(차단 · 비상정지 · 오류 · 종료 · 통신 끊김 · [즉시 끄기] - 잠금을 기다리지 않음 ·
+  짧은 시간 한도 · 실패면 경보 "TEC 출력 끄기 실패 · 전원 장치에서 직접 차단 필요") · 통신 오류 = 경보 `tec_io` + 바로 끄기 + `TecError`(측정 · 온도 시험은 장비 오류로 멈춤).
+- **안전**: 가열 출력(+)만 "열선 켜짐"(차단 온도 = `tec_max_c` 100 °C · 온도 못 읽음 · 연속 최대 시간) · 냉각 출력은 막지 않는다 · 끄는 길은 `_tec_trip`("TEC 차단 · …").
+  TEC 는 X · Y 이동을 막지 않는다. 비상정지는 '!' 뒤 바로 TEC 끄기(실패면 경보 `estop_tec`). 히트건 버튼 · 명령은 "가열 장치 TEC" · TEC 명령은 "가열 장치 히트건" 으로 거절.
+  TEC 릴레이(극성 · 차단)는 개별 릴레이 버튼이 거절("TEC 릴레이 · TEC 버튼 사용"). 조합 검사 `config.tec_problems`.
+- **측정 · 온도 시험**: `heater.make_heater` → `TecHeater`(같은 인터페이스 · `pct` 부호 있음 · 켜기 유지 없음 · `off_now`). 스테이션 켜기 = 출력 켬 · 예비 냉각 = 냉각 극성 −`tec_precool_pct`(15 %) ·
+  가열 전 극성 가열 · 냉각 ramp 는 `LineControl(u_min = −냉각 최대)`(냉각 단계만 음수) · 자연 냉각은 0 V 유지. 차단 온도 · 표 · 모델은 `config.heat_cd`(TEC 면 `tec_max_c` · `tec_curve` · `tec_model_*` 를
+  heat_curve · heat_model_* 이름으로 - cond 에도 그 이름) · 저장은 `config.heat_save_keys`(TEC 면 tec_* 로). 재개는 가열 장치가 바뀌었으면 거절 "가열 장치 바뀜 · 새로 측정 필요".
+  기록: control.csv · temp.csv 끝에 "극성" · "TEC 전압(V)"(TEC 일 때만 - 히트건 머리글 그대로) · summary.csv "가열 장치"(TEC 만) · 로그 "가열 사용 · TEC · …".
+  온도 시험은 [시작] · [최대 속도 재기] · [환경 맞추기] 만(그 밖 "히트건 전용 · 가열 장치 TEC" · 버튼 꺼짐) · [환경 맞추기] 천장 부족 "TEC 최대 전압 · 전류 한도 확인".
+- 화면: 수동 제어 릴레이 시험 TEC 줄([켜기] [끄기] [즉시 끄기] · % −100 ~ 100 [적용] · [읽기] · "출력 켜짐 · 가열 30 % · 4.20 V · 읽음 4.18 V 2.10 A") · 상태줄 "TEC 꺼짐 / 가열 n % / 냉각 n %" ·
+  측정 조건 "가열 사용"(키 run_heater_use 그대로) · 직접 명령 대상 "TEC 전원 장치"(`psu` · 조회만). 명령 `tec_off_now` 는 측정 · 순회 중에도 된다.
+- **실장비 확인 필요**: 전원 장치 모델 · 명령 틀 · 응답 형식 · GPIB 시간 · LINX 응답 시간 · 재시작 대기 · TEC 열 모델(`tec_model_*`) · 극성 릴레이 방식.
 
 ## 3. 스테이지 드라이버 규칙 (펌웨어 때문에)
 - 시리얼은 일꾼 스레드 하나. 명령은 한 번에 하나, 응답을 받은 뒤 다음 명령. 예외는 `!`(줄 서지 않고 `Stage.bang()` 이 바로 쓴다).

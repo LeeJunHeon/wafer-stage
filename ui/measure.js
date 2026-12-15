@@ -372,13 +372,14 @@ function openRunCond() {
   /* 히트건 사용 끔(기록 모드): 시작 · 가열 끝 · 냉각 끝 온도 · 반복 · 가열 · 냉각 · 쿨러 칸을 잠근다 / 켜면 기록 시간을 잠근다 */
   const HEAT_ONLY = ["run_start_c", "run_heater_off_c", "run_cool_end_c", "run_repeat", "run_rate_by", "run_heat_time_s", "run_cool_time_s", "run_heat_mode",
     "run_point_step_c", "run_cool_mode", "cool_rate_separate", "run_cool_rate_c_min", "heater_lead_c", "run_fan_during_cool", "run_cooler_mode", "run_cooler_during_heat"];
+  const useName = c.heat_source === "tec" ? "가열 사용" : "히트건 사용";          // 가열 장치 TEC 면 "가열 사용"(키는 run_heater_use 그대로)
   const lockRate = () => {
     const t = f.run_rate_by.value === "time", heat = f.run_heater_use.checked;
     const byStep = t ? "" : "속도 정하는 방법 · 점 간격이면 안 씀", byTime = t ? "속도 정하는 방법 · 걸리는 시간이면 안 씀" : "";
     setOff(f.run_heat_time_s, byStep); setOff(f.run_cool_time_s, byStep);
     setOff(f.run_point_step_c, byTime); setOff(f.cool_rate_separate, byTime); setOff(f.run_cool_rate_c_min, byTime);
-    if (!heat) for (const k of HEAT_ONLY) setOff(f[k], "히트건 사용 끔이면 안 씀");
-    setOff(f.run_hold_s, heat ? "히트건 사용 켬이면 안 씀" : "");
+    if (!heat) for (const k of HEAT_ONLY) setOff(f[k], useName + " 끔이면 안 씀");
+    setOff(f.run_hold_s, heat ? useName + " 켬이면 안 씀" : "");
     setOff(f.run_interval_s, f.run_read_mode.value === "sync" ? "읽기 방식 동시 · 쉬지 않고 연속이라 측정 간격을 쓰지 않음" : "");
   };
   const upd = () => { lockRate(); const pt = condPatch(); expect.textContent = expectText(Object.assign({}, c, pt), pt.run_heater_use === false ? nUse : nUse * (pt.run_repeat || 1)); };
@@ -386,7 +387,7 @@ function openRunCond() {
   upd();
   const left = h("div", { class: "form" },
     h("h4", { text: "저항 측정" }), "측정 전압 (V)", f.meter_volt, "4단자", f.meter_four_wire, "평균 횟수", f.meter_avg_count, "NPLC", f.meter_nplc, "전류 한도 (A)", f.meter_ilim_a, "범위 바꿀 때 한도 다시 걸기", f.meter_relimit,
-    h("h4", { text: "온도" }), "히트건 사용", f.run_heater_use, "기록 시간 (s)", f.run_hold_s, "시작 온도 (°C)", f.run_start_c, "가열 끝 온도 (°C)", f.run_heater_off_c,
+    h("h4", { text: "온도" }), useName, f.run_heater_use, "기록 시간 (s)", f.run_hold_s, "시작 온도 (°C)", f.run_start_c, "가열 끝 온도 (°C)", f.run_heater_off_c,
     "냉각 끝 온도 (°C)", f.run_cool_end_c, "반복 (회)", f.run_repeat, "읽기 방식", f.run_read_mode, "측정 간격 (s)", f.run_interval_s);
   const right = h("div", { class: "form" },
     h("h4", { text: "가열 · 냉각" }), "속도 정하는 방법", f.run_rate_by, "가열 시간 (s)", f.run_heat_time_s, "냉각 시간 (s)", f.run_cool_time_s,

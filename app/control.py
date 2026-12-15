@@ -21,13 +21,15 @@ from app.devices import meters
 from app.devices.camera import Camera, CameraError
 from app.devices import stage as stage_mod
 from app.devices.stage import PPMM, Stage, StageError
+from app.devices import linx as linx_mod
+from app.devices.psu import TecPsu
 from app.logs import Logs
 from app.jobs.run import DONE as RUN_DONE, FAIL as RUN_FAIL, SKIPPED as RUN_SKIPPED, STOPPED as RUN_STOPPED, Runner
 from app.heaterlog import HeaterLog
 from app.jobs.temptest import TempTest
 from app.jobs.tour import Tour
 from app.prep import Prep
-from app.safety import BY_MANUAL, BY_RUN, Rejected, Safety
+from app.safety import BY_MANUAL, BY_RUN, Rejected, Safety, TecError
 from app.state import ALARM, NOTICE, State
 
 N_RELAY = config_mod.N_RELAY
@@ -59,6 +61,8 @@ METER_RAW_NO_HEAD = {"k2450": ("MEAS", "READ", "INIT", "*TST", "*CAL"), "k2110":
 RAW_METER_NO = "직접 명령은 조회만 가능 · 출력과 설정은 버튼 사용"
 # 송풍 · 열선 릴레이는 개별 릴레이 버튼 · 쿨러 경로로 켜고 끄지 않는다(히트건 인터락: 송풍을 먼저 켜고 열선을 켜면 히트건이 오류를 낸다).
 RELAY_HEATER_NO = "히트건 릴레이 · 히트건 버튼 사용"
+# 가열 장치 TEC 의 극성 · 차단 릴레이도 개별 릴레이 버튼으로 바꾸지 않는다(극성은 0 V 에서만 · 차단 릴레이는 TEC 켜기 · 끄기 순서가 정한다).
+RELAY_TEC_NO = "TEC 릴레이 · TEC 버튼 사용"
 # 연결할 때 배너의 EEPROM 줄(stage.parse_eeprom) → 초기 설정 2 의 한 줄 · 로그
 EEPROM_TEXT = {"restored": "마지막 저장 위치 복원 · 꺼진 동안 손으로 밀었다면 원점 다시",
                "unsaved": "지난 종료 때 위치 저장 안 됨 · 원점 다시 설정",
@@ -133,6 +137,14 @@ class Controller:
         self._boot_until = None                                     # 스테이션(송풍)을 새로 켠 뒤 열선 100 % 유지가 끝나는 시각(clock) · 아니면 None
         self._boot_pending = None                                   # 유지 중에 들어온 마지막 출력 %(끝나는 순간 적용)
         self.heat_q = 1.0                                           # 목표선 제어가 배운 배율(RelayHeater.q) - 프로그램을 켜면 1
+        # 가열 장치 TEC(heat_source = tec): 전원 장치 · 극성 보드 · 극성 전환 · 출력 상태(tec_* 함수 한 곳)
+        self.open_linx = linx_mod.open_linx                         # 극성 보드(LINX) 포트 여는 함수 - 장비를 꽂는 자리(시험은 시험용 보드를 꽂는다)
+        self.tec_psu: Optional[TecPsu] = None
+        self.tec_board: Optional[linx_mod.LinxBoard] = None
+        self.tec_pol = linx_mod.TecPolarity(self.cfg, lambda: self.tec_board, self._tec_relay)
+        self._tec = {"out": False, "pct": 0.0, "volt": 0.0, "v": None, "i": None, "t": None, "by": None}    # 출력 · 출력 %(부호) · 보낸 전압 · 읽은 V · A · 읽은 시각
+        self._tec_flip_t = None                                     # 마지막 극성 전환 시각(clock) - tec_flip_min_s
+        self.tec_q = 1.0                                            # TEC 목표선 제어가 배운 배율(TecHeater.q · 히트건과 따로) - 프로그램을 켜면 1
         self._fan_off_epoch = None                                  # 같은 시각(화면용 epoch)
         self._folder_picker = None                                  # 폴더 선택 창을 띄우는 함수(창으로 실행했을 때 run.py 가 넘긴다)
         self._cam_lock = threading.Lock()                           # 카메라 열기(연결 · 목록용 열어 보기)는 한 번에 하나
@@ -244,7 +256,7 @@ class Controller:
         self.state.clear_alarm("stage_lost")
         self._stage_status()
         self.logs.app("스테이지 연결 · %s · 펌웨어 %s" % (port, self.stage.firmware))
-        if self.stage.heat_capable:
+        if self.stage.heat_capable or self.tec_mode():               # 가열 장치 TEC 는 열선 출력 펌웨어가 필요 없다
             self.state.clear_alarm("fw_heat")
         else:                                                       # V11: 이동 · 쿨러는 되고 열선 출력 % 가 필요한 일은 거절한다
             self.state.alarm("fw_heat", stage_mod.FW_NEED, NOTICE)
@@ -262,6 +274,10 @@ class Controller:
     def disconnect_stage(self):
         """[연결 끊기]: 닫을 때와 같은 순서 - 측정 · 온도 시험 정지 → 이동 멈춤(st 로 확인) → 릴레이 끄기 → 핀 맨 위 → 위치 저장 → 스테이지 닫기."""
         self._stop_jobs("연결 끊기")
+        if self._tec["out"]:                                        # 차단 · 극성 릴레이가 꺼지기 전에 TEC 부터 끈다
+            self.tec_off_urgent("스테이지 연결 끊기", cut=False)
+        if self.tec_pol.mode == "relay":
+            self.tec_pol.cur = None
         if self.stage.connected:
             self._halt_motion("연결 끊기")
             self._heater_why = "연결 끊기"                           # 릴레이를 끄기 전에 까닭을 정해 둔다(_heater_sync 가 "릴레이 꺼짐 감지" 대신 이 까닭으로 한 번)
@@ -428,7 +444,10 @@ class Controller:
         fan, el, _ = self._roles()
         r = self.stage.relays
         fv, ev = (False, False) if force_off else (r[fan - 1], r[el - 1])
-        if ev is True and self.safety.element_on_t is None:
+        tec = self.tec_mode()                                       # TEC: 안전 감시의 "열선" 은 TEC 출력이 정한다(_tec_safety) - 릴레이로 덮지 않는다
+        if tec:
+            pass
+        elif ev is True and self.safety.element_on_t is None:
             self.safety.element_turned_on(self._heater_by or self.safety.heater_by or BY_RUN)     # 누가 켰는지 모르면 측정 쪽 규칙(더 엄한 쪽)
         elif ev is False and self.safety.element_on_t is not None:
             self.safety.element_turned_off()
@@ -438,7 +457,8 @@ class Controller:
         if ev is False or fv is False:                              # 열선 · 송풍이 꺼졌다(끄기 · 차단 · 비상정지 · 통신 끊김): 켜기 유지도 끝
             self._boot_until = self._boot_pending = None
         p = self.stage.heat_pct if (self.stage.heat_capable and not force_off) else None
-        self.safety.element_full(ev is True and (p is None or p >= int(self.cfg["heater_full_pct"])))     # 열선 연속 최대 시간은 거의 최대 출력일 때만
+        if not tec:
+            self.safety.element_full(ev is True and (p is None or p >= int(self.cfg["heater_full_pct"])))     # 열선 연속 최대 시간은 거의 최대 출력일 때만
         active = fv is True or ev is True
         if active and not self._heater_active:
             self._heater_active = True
@@ -448,7 +468,8 @@ class Controller:
                 self.logs.app("히트건 켬 · 릴레이 켜짐 감지")
         elif not active and self._heater_active and fv is False and ev is False:
             self._heater_active = False
-            self.safety.heater_released()
+            if not tec:
+                self.safety.heater_released()
             self._fan_off_at = self._fan_off_epoch = None
             self.state.set("heater_on_since", None)
             if not self._heater_off_logged:
@@ -465,7 +486,8 @@ class Controller:
                                   "pct": self.heater_pct() if self.stage.connected else None, "heat_fw": bool(self.stage.heat_capable),
                                   "boot_left": round(self.boot_left(), 1), "boot_pending": self._boot_pending,
                                   "method": self.stage.method_text() if self.stage.heat_capable else "",
-                                  "sync": dict(self.stage.heat_sync, cfg=self.cfg["heater_sync"], rot=self.stage.heat_rot) if self.stage.heat_capable else None})
+                                  "sync": dict(self.stage.heat_sync, cfg=self.cfg["heater_sync"], rot=self.stage.heat_rot) if self.stage.heat_capable else None,
+                                  **({"source": "tec", "tec": self._tec_view()} if self.tec_mode() else {})})     # 히트건이면 예전 그대로(키도 같게)
 
     def _apply_migration(self):
         """예전 settings.json 을 지금 규칙으로 옮긴 것(config._migrate)을 로그에 한 줄씩 남기고 파일에 저장한다.
@@ -486,12 +508,24 @@ class Controller:
         c = self.cfg
         return int(c["heater_fan_relay"]), int(c["heater_element_relay"]), [int(n) for n in c["cooler_relays"]]
 
+    def _tec_relays(self):
+        """가열 장치 TEC 의 극성(Mega 릴레이 방식) · 차단 릴레이 번호(0 = 없음은 뺌). 히트건이면 빈 목록."""
+        if not self.tec_mode():
+            return []
+        c = self.cfg
+        out = [int(c["tec_cut_relay"])]
+        if c["tec_polarity_mode"] == "relay":
+            out.append(int(c["tec_polarity_relay"]))
+        return [n for n in out if n]
+
     def _relay_is_on(self, n) -> bool:
         return self.stage.relays[n - 1] is True
 
     def _heater_on(self) -> bool:
         """히트건 켜짐 = 송풍 또는 열선이 켜짐(X · Y 이동 거절의 기준)."""
         fan, el, _ = self._roles()
+        if self.tec_mode():                                         # TEC 출력은 X · Y 이동을 막지 않는다(안전 감시의 "열선" 은 TEC 출력)
+            return self._relay_is_on(fan) or self._relay_is_on(el)
         return self.safety.element_on_t is not None or self._relay_is_on(fan) or self._relay_is_on(el)
 
     def _element_on(self) -> bool:
@@ -509,11 +543,21 @@ class Controller:
         elif kind == "wd_trip":
             self.state.alarm("wd", "통신 끊김 · 릴레이 차단", NOTICE)
             self.logs.app("통신 감시 작동 · %s" % text, "warn")
+            self._tec_off_bg("통신 감시 작동")
         elif kind == "lost":
             self.state.set_device("stage", "오류", "통신 끊김 · " + text[:40], self.stage.port_name)
             self.state.alarm("stage_lost", "스테이지 연결 끊김", ALARM)
             self._heater_sync("통신 끊김", force_off=True)
             self.logs.app("스테이지 통신 끊김 · %s" % text, "error")
+            self._tec_off_bg("스테이지 통신 끊김")
+
+    def _tec_off_bg(self, why):
+        """스테이지 통신 끊김 · 통신 감시 · 보드 재시작: 보드는 릴레이(차단 · 극성)를 껐다 → TEC 도 꺼진 것으로 보고 전원 장치에도 끄기를 보낸다(스레드 - 일꾼을 막지 않게)."""
+        if self.tec_psu is None and not self._tec["out"]:
+            return
+        if self.tec_pol.mode == "relay":
+            self.tec_pol.cur = None                                 # 보드가 극성 릴레이를 껐다 - 극성 모름
+        threading.Thread(target=self.tec_off_urgent, args=(why, False), daemon=True, name="tec-off").start()
 
     def _board_reboot(self, text):
         """보드가 다시 시작됐다: 비상정지와 같이 잠그고, wd 를 다시 보내고, 위치 확인 경보를 낸다."""
@@ -521,6 +565,7 @@ class Controller:
         self.state.alarm("reboot", "보드 재시작 · 위치 확인 필요", ALARM)
         self.logs.app("보드 재시작 감지 · %s" % text, "error")
         self._heater_sync("보드 재시작", force_off=True)
+        self._tec_off_bg("보드 재시작")
         try:
             self.stage.call("wd %d" % int(self.cfg["watchdog_ms"]), None, lambda ln: "통신 감시" in ln, 3.0, prio=0)
             self.stage.read_relays()
@@ -554,6 +599,11 @@ class Controller:
             self.state.alarm("estop_io", "비상정지 신호 전송 실패 · 모터 전원 직접 차단 필요", ALARM)
             self.logs.app("비상정지 신호 실패 · %s" % e, "error")
         self.logs.app("비상정지 (%s) · '!' %s · %.1f ms" % (source, "전송" if banged else "못 보냄", (time.monotonic() - t0) * 1000))
+        if self.tec_psu is not None or self._tec["out"]:            # TEC: 전원 장치 바로 끄기(차단 · 극성 릴레이는 아래 r all 0 이 끈다)
+            if self.tec_pol.mode == "relay":
+                self.tec_pol.cur = None
+            if not self.tec_off_urgent("비상정지", cut=False):
+                self.state.alarm("estop_tec", "TEC 출력 끄기 실패 · 전원 장치에서 직접 차단 필요", ALARM)
         if banged:
             try:
                 self.stage.submit("r all 0", None, stage_mod.is_rs, 3.0, prio=0).result(timeout=10)
@@ -585,7 +635,7 @@ class Controller:
             except StageError as e:
                 raise Rejected("위치 읽기 실패로 해제 불가 · %s" % e)
         self.safety.release()
-        self.state.clear_alarm("estop_io", "estop_relay", "estop_k2450")
+        self.state.clear_alarm("estop_io", "estop_relay", "estop_k2450", "estop_tec")
         self.logs.app("비상정지 풀림 · 위치를 다시 읽음")
         return {"locked": False}
 
@@ -885,6 +935,8 @@ class Controller:
         fan, el, cool = self._roles()
         if n in (fan, el):
             raise Rejected(RELAY_HEATER_NO)
+        if n in self._tec_relays():
+            raise Rejected(RELAY_TEC_NO)
         if n not in cool:
             raise Rejected("R%d 미배정 · 쿨러 릴레이 아님" % n)
         why = self.safety.reject_relay_on()
@@ -900,16 +952,23 @@ class Controller:
         fan, el, _ = self._roles()
         if n in (fan, el):
             raise Rejected(RELAY_HEATER_NO)
+        if n in self._tec_relays():
+            raise Rejected(RELAY_TEC_NO)
         self._switch(n, False, None)
         return {"relays": list(self.state.get("relays"))}
 
     def relays_off(self):
         """[전체 끄기]: 히트건은 끄는 순서대로(열선 끔 → 송풍은 heater_fan_after_s 뒤), 그 밖의 릴레이는 바로 끈다.
         온도 시험 중이면 시험을 [정지] 하고 그 정리(히트건 끄는 순서 · 쿨러 끔)가 끝나기를 기다린 뒤 나머지를 끈다 - 끄기는 언제나 된다."""
-        self._need_stage()
         if self.temptest.active:
             self.temptest.stop()
             self.temptest.join(timeout=10)
+        if self.tec_mode() and (self._tec["out"] or self.tec_psu is not None):     # TEC 는 바로 끈다(0 V → 출력 끔 → 차단 릴레이 → 극성 가열)
+            if self._tec["out"]:
+                self.tec_off(BY_MANUAL, "전체 끄기", ramp=False)
+            if not self.stage.connected:
+                return {"relays": list(self.state.get("relays"))}
+        self._need_stage()
         self.heater_off(BY_MANUAL)
         fan, el, _ = self._roles()
         for n in range(1, N_RELAY + 1):
@@ -1083,6 +1142,8 @@ class Controller:
         """송풍이 켜진 동안 열선 출력 %(0 = 열선 끔). 측정(LineControl) · 온도 시험 · 수동 [적용] 이 같이 쓴다.
         0 보다 크게 하려면 송풍이 켜져 있어야 한다(인터락 - 송풍이 꺼져 있으면 [켜기] 로 열선 → 송풍 순서부터). 열선이 꺼져 있다 켜지면 켜기 판정(차단 온도 · 온도 읽기)을 본다.
         상한 heater_max_pct. 펌웨어도 송풍이 꺼져 있으면 거부한다."""
+        if float(pct) > 0:
+            self._need_heatgun()
         self._need_heat_fw()
         pct = max(0.0, min(float(self.cfg["heater_max_pct"]), round(float(pct), 1)))        # 0.1 % 단위(V18)
         fan = self._roles()[0]
@@ -1178,6 +1239,7 @@ class Controller:
     def heater_on(self, by: str = BY_MANUAL):
         """히트건 켜기. 송풍이 꺼져 있으면 열선 켬 → heater_start_gap_s → 송풍 켬, 이미 켜져 있으면 열선만 켠다.
         기다리는 동안은 잠금 밖이다 - 그 사이 안전 감시 · 끄기 · 비상정지가 열선을 끌 수 있고, 그러면 송풍을 켜지 않고 둘 다 끈다."""
+        self._need_heatgun()
         self._need_stage()
         fan, el, _ = self._roles()
         with self._heater_lock:
@@ -1238,6 +1300,8 @@ class Controller:
 
     def heater_element(self, on: bool, by: str = BY_MANUAL):
         """송풍이 켜진 동안 열선만 켜고 끈다(측정의 가열 속도 제어 · 수동 [열선 끄기 · 켜기]). 송풍이 꺼져 있으면 열선을 켜지 않는다."""
+        if on:
+            self._need_heatgun()
         self._need_stage()
         fan = self._roles()[0]
         with self._heater_lock:
@@ -1297,6 +1361,446 @@ class Controller:
             return self._heater_on(), due is not None, (0.0 if due is None else max(0.0, due - self.clock()))
 
     # ------------------------------------------------------------------
+    # TEC(heat_source = tec): GPIB 전원 장치(TecPsu) + 극성 전환(TecPolarity - LINX 보드 · Mega 릴레이 · 고정) + 차단 릴레이(tec_cut_relay · 선택).
+    # 켜고 끄는 순서 · 극성 · 안전은 여기 한 곳(히트건과 같은 _heater_lock · 같은 Safety · 같은 켠 주체 규칙). 수동 버튼 · 측정 · 온도 시험(TecHeater)이 모두 이 함수를 지난다.
+    #   켜기: 극성 가열 → 차단 릴레이 켬 → 0 V → 출력 켬.  출력 % 는 부호 있음(+ 가열 · − 냉각) · 전압 = |%| ÷ 100 × tec_max_volt(전원 장치 쪽에서도 자름).
+    #   극성은 언제나 0 V 에서만: 0 V → tec_flip_wait_s → 극성 → tec_flip_wait_s → 새 전압. 반대 극성은 |%| ≥ tec_flip_pct 이고 마지막 전환에서
+    #   tec_flip_min_s 가 지났을 때만(그 전에는 0 V) · 단계 시작의 명시 전환(tec_set_polarity)은 최소 간격을 보지 않는다.
+    #   끄기(정상 끝): tec_off_ramp_v_s 로 0 V 까지 → 출력 끔 → 차단 릴레이 끔 → 극성 가열.  차단 · 비상정지 · 오류 · 종료 · 통신 끊김은 바로(tec_off_urgent - 잠금 없이).
+    #   안전 판정은 가열 출력(+)을 "열선 켜짐" 으로 본다(차단 온도 tec_max_c · 온도 못 읽음 · 연속 최대 시간). 냉각 출력은 식히는 쪽이라 막지 않는다.
+    #   TEC 는 X · Y 이동을 막지 않는다(판 아래 장치 - 헤드와 상관없음).
+    # ------------------------------------------------------------------
+    TEC_RAMP_STEP_S = 0.5                                           # 끄기 내림 한 걸음
+
+    def tec_mode(self) -> bool:
+        return config_mod.is_tec(self.cfg)
+
+    def tec_out(self) -> bool:
+        return bool(self._tec["out"])
+
+    def tec_pct(self) -> float:
+        return float(self._tec["pct"])
+
+    def tec_can_cool(self) -> bool:
+        return bool(self.cfg["tec_cool_use"]) and self.tec_pol.can_cool()
+
+    def _need_tec(self):
+        if not self.tec_mode():
+            raise Rejected("가열 장치 히트건")
+
+    def _need_heatgun(self):
+        if self.tec_mode():
+            raise Rejected("가열 장치 TEC")
+
+    def _need_psu(self):
+        dev = self.tec_psu
+        if dev is None or not dev.is_open:
+            raise Rejected("전원 장치 연결 안 됨")
+        return dev
+
+    def _tec_relay(self, n, on):
+        """극성 릴레이(TecPolarity relay 방식): 켜기는 비상정지 잠금이면 거절 · 끄기는 언제나."""
+        self._need_stage()
+        if on:
+            why = self.safety.reject_relay_on()
+            if why:
+                raise Rejected(why)
+        self._switch(n, on, self.safety.generation if on else None, prio=1)
+
+    def tec_problem(self):
+        """TEC 를 켤 수 없는 까닭(측정 · 온도 시험 시작 조건 · 수동 [켜기]) · 되면 None."""
+        if self.tec_psu is None or not self.tec_psu.is_open:
+            return "전원 장치 연결 안 됨"
+        why = self.tec_pol.ready()
+        if why:
+            return why
+        cut = int(self.cfg["tec_cut_relay"])
+        if (cut or self.tec_pol.mode == "relay") and not self.stage.connected:
+            return "스테이지 연결 필요 · TEC 릴레이"
+        return None
+
+    # ---- 연결 ----
+    def connect_tec_psu(self, addr: Optional[str] = None):
+        self._need_tec()
+        addr = (addr or self.cfg["tec_psu_addr"]).strip()
+        if not addr:
+            raise Rejected("전원 장치 주소 선택 필요")
+        if meters.visa_kind(addr) == "시리얼":
+            raise Rejected("시리얼 포트는 전원 장치로 사용 불가")
+        self._close_psu("다시 연결")
+        self.state.set_device("psu", "연결 중", "", addr)
+        dev = TecPsu(addr, self.cfg)
+        try:
+            dev.open()                                              # 이름 조회 → 시작 명령 → 0 V → 출력 끔 → 전류 한도
+        except meters.VisaUnavailable as e:
+            self.state.set_device("psu", "오류", "드라이버 없음", addr)
+            raise Rejected(str(e))
+        except meters.VisaError as e:
+            self.state.set_device("psu", "오류", str(e), addr)
+            self.logs.app("전원 장치 연결 실패 · %s" % e, "warn")
+            raise Rejected(str(e))
+        with self._heater_lock:
+            self.tec_psu = dev
+            self._tec.update(out=False, pct=0.0, volt=0.0, v=None, i=None, t=None)
+            self._tec_pol_home("전원 장치 연결")
+        self.state.set_device("psu", "연결", "", addr, dev.idn)
+        self.state.clear_alarm("tec_io")
+        self._remember(tec_psu_addr=addr)
+        self.logs.app("전원 장치 연결 · %s · %s" % (addr, dev.idn))
+        self._publish_heater()
+        return {"addr": addr, "idn": dev.idn}
+
+    def disconnect_tec_psu(self):
+        self._close_psu("연결 끊기")
+        self.state.set_device("psu", "끊김", "", "")
+        self._publish_heater()
+        return {}
+
+    def _close_psu(self, why):
+        dev = self.tec_psu
+        if dev is None:
+            return
+        if self._tec["out"]:
+            self.tec_off_urgent("전원 장치 " + why)
+        else:
+            try:
+                dev.off_urgent(1.0)                                 # 꺼져 있어도 0 V · 출력 끔을 한 번 더(앞판에서 켰을 수 있다)
+            except meters.VisaError:
+                pass
+        self.tec_psu = None
+        dev.close()
+
+    def connect_tec_pol(self, port: Optional[str] = None):
+        """극성 보드(LINX · 옛 Uno) 연결. 사용 안 할 포트(blocked_ports)여도 연다 - 그 목록은 스테이지용이다(기본 COM4 = 이 보드)."""
+        self._need_tec()
+        if self.cfg["tec_polarity_mode"] != "linx":
+            raise Rejected("극성 전환 방식 LINX 아님")
+        port = (port or self.cfg["tec_linx_port"]).strip()
+        if not port:
+            raise Rejected("극성 보드 포트 선택 필요")
+        if self.stage.connected and port.upper() == str(self.stage.port_name or "").upper():
+            raise Rejected("%s 스테이지 포트 · 다른 포트 선택 필요" % port)
+        self._close_pol("다시 연결")
+        self.state.set_device("tecpol", "연결 중", "", port)
+        board = linx_mod.LinxBoard(port, opener=self.open_linx, sleep=self.sleep, clock=self.clock, log=self.logs.serial)
+        try:
+            board.open()                                            # 재시작 대기 → 입력 비우기 → Sync
+        except linx_mod.LinxError as e:
+            self.state.set_device("tecpol", "오류", str(e), port)
+            self.logs.app("극성 보드 연결 실패 · %s · %s" % (port, e), "warn")
+            raise Rejected("극성 보드 %s" % e if not str(e).startswith("극성 보드") else str(e))
+        except Exception as e:                                      # noqa: BLE001 - 포트 열기 실패(pyserial)
+            why = stage_mod.port_open_text(port, e)
+            self.state.set_device("tecpol", "오류", why, port)
+            self.logs.app("극성 보드 연결 실패 · %s · %s: %s" % (port, type(e).__name__, e), "warn")
+            raise Rejected(why)
+        with self._heater_lock:
+            self.tec_board = board
+            self.tec_pol.cur = None                                 # 열면 보드가 재시작해 핀이 LOW 다(극성 모름) → 가열로 맞춘다
+            self._tec_pol_home("극성 보드 연결")
+        self.state.set_device("tecpol", "연결", "", port, "LINX · %d번 핀" % int(self.cfg["tec_linx_pin"]))
+        self.state.clear_alarm("tec_io")
+        self._remember(tec_linx_port=port)
+        self.logs.app("극성 보드 연결 · %s · LINX · %d번 핀" % (port, int(self.cfg["tec_linx_pin"])))
+        self._publish_heater()
+        return {"port": port}
+
+    def disconnect_tec_pol(self):
+        self._close_pol("연결 끊기")
+        self.state.set_device("tecpol", "끊김", "", "")
+        self._publish_heater()
+        return {}
+
+    def _close_pol(self, why):
+        b = self.tec_board
+        if b is None:
+            return
+        if self._tec["out"]:
+            self.tec_off_urgent("극성 보드 " + why)                  # 극성을 못 바꾸게 되기 전에 끈다
+        self.tec_board = None
+        if self.tec_pol.mode == "linx":
+            self.tec_pol.cur = None
+        b.close()
+
+    def _tec_pol_home(self, why):
+        """출력이 꺼진 때 극성을 가열로(쓸 수 있을 때만 · 실패는 로그 - 켜기가 다시 맞춘다). _heater_lock 안에서."""
+        if self._tec["out"] or self.tec_pol.ready() or self.safety.locked:
+            return
+        try:
+            self.tec_pol.set(linx_mod.HEAT)
+        except (linx_mod.LinxError, Rejected) as e:
+            self.logs.app("TEC 극성 가열 맞춤 실패 · %s · %s" % (why, e), "warn")
+
+    # ---- 켜기 · 출력 · 극성 · 끄기 ----
+    def _tec_fail(self, e, what):
+        """전원 장치 · 극성 보드 통신 오류: 경보 · 바로 끄기 시도 → TecError(측정 · 온도 시험은 장비 오류로 멈춘다)."""
+        text = "TEC 전원 장치 오류 · %s" % str(e)[:40] if isinstance(e, meters.VisaError) else "TEC %s" % str(e)[:50]
+        self.state.alarm("tec_io", text, ALARM, dismiss=True)
+        self.logs.app("TEC %s 실패 · %s" % (what, e), "error")
+        self.tec_off_urgent("오류")
+        raise TecError(text)
+
+    def tec_on(self, by: str = BY_MANUAL):
+        """출력 켜기: 극성 가열 → 차단 릴레이 켬 → 0 V → 출력 켬. 이미 켜져 있으면 그대로."""
+        self._need_tec()
+        with self._heater_lock:
+            if self._tec["out"]:
+                return self._heater_reply()
+            why = self.safety.reject_relay_on() or self.tec_problem()
+            if why:
+                raise Rejected(why)
+            dev = self.tec_psu
+            g = self.safety.generation
+            cut = int(self.cfg["tec_cut_relay"])
+            try:
+                if self.tec_pol.cur != linx_mod.HEAT:
+                    self.tec_pol.set(linx_mod.HEAT)                 # 출력이 꺼져 있다 = 0 V
+                if cut:
+                    self._switch(cut, True, g)
+                if not self.safety.gen_ok(g):
+                    raise Rejected(self._cancel_text())
+                dev.set_volt(0.0)
+                dev.output(True)
+            except meters.VisaError as e:
+                self._tec_fail(e, "켜기")
+            except linx_mod.LinxError as e:
+                self._tec_fail(e, "켜기")
+            except Rejected:
+                self.tec_off_urgent("켜기 실패")
+                raise
+            self._tec.update(out=True, pct=0.0, volt=0.0, by=by)
+            self.safety.heater_by = by
+            self.state.set("heater_on_since", time.time())
+            self.state.clear_alarm("tec_io")
+            self.logs.app("TEC 켬 · %s · 가열 극성 0 V" % by)
+            self._publish_heater()
+        return self._heater_reply()
+
+    def _tec_flip(self, dev, want, g):
+        """극성 전환(_heater_lock 안 · 출력 켜짐): 0 V → 대기 → 극성 → 대기. 세대가 바뀌면(비상정지 · 정지) 거기서 멈춘다."""
+        old = self.tec_pol.cur
+        wait = float(self.cfg["tec_flip_wait_s"])
+        dev.set_volt(0.0)
+        self._tec.update(pct=0.0, volt=0.0)
+        self._tec_safety(0.0)
+        self.sleep(wait)
+        if not self.safety.gen_ok(g) or not self._tec["out"]:
+            raise Rejected(self._cancel_text())
+        self.tec_pol.set(want)
+        self.sleep(wait)
+        if not self.safety.gen_ok(g) or not self._tec["out"]:
+            raise Rejected(self._cancel_text())
+        self._tec_flip_t = self.clock()
+        self.logs.app("TEC 극성 · %s → %s" % (linx_mod.POL_NAME.get(old, "모름"), linx_mod.POL_NAME[want]))
+
+    def tec_power(self, pct, by: str = BY_MANUAL):
+        """출력 %(부호 있음 · + 가열 · − 냉각). 가열은 heater_max_pct · 냉각은 tec_cool_max_pct 로 자르고, 냉각을 쓰지 않으면(tec_cool_use 끔 · 극성 고정) − 는 0.
+        반대 극성은 |%| ≥ tec_flip_pct 이고 마지막 전환에서 tec_flip_min_s 가 지났을 때만 바꾼다 - 아니면 0 V. 출력이 꺼져 있으면 0 만 받는다."""
+        self._need_tec()
+        p = round(float(pct), 1)
+        if p > 0:
+            p = min(p, float(self.cfg["heater_max_pct"]))
+        elif p < 0:
+            p = max(p, -float(self.cfg["tec_cool_max_pct"])) if self.tec_can_cool() else 0.0
+        with self._heater_lock:
+            if not self._tec["out"]:
+                if p == 0:
+                    return self._heater_reply()
+                raise Rejected("TEC 출력 꺼짐 · [켜기] 필요")
+            dev = self._need_psu()
+            g = self.safety.generation
+            want = linx_mod.HEAT if p > 0 else linx_mod.COOL if p < 0 else None
+            try:
+                if want is not None and want != self.tec_pol.cur:
+                    ft = self._tec_flip_t
+                    if abs(p) < float(self.cfg["tec_flip_pct"]) or (ft is not None and self.clock() - ft < float(self.cfg["tec_flip_min_s"])):
+                        p = 0.0                                     # 문턱 · 최소 간격 전: 지금 극성에서 0 V
+                    else:
+                        self._tec_flip(dev, want, g)
+                if p > 0 and self.safety.element_on_t is None:
+                    self._check_element_on(by)
+                if p != 0 and not self.safety.gen_ok(g):
+                    raise Rejected(self._cancel_text())
+                v = abs(p) / 100.0 * float(self.cfg["tec_max_volt"])
+                if abs(v - dev.v_set) > 1e-6 or p == 0:
+                    v = dev.set_volt(v)
+                else:
+                    v = dev.v_set
+            except meters.VisaError as e:
+                self._tec_fail(e, "출력")
+            except linx_mod.LinxError as e:
+                self._tec_fail(e, "극성 전환")
+            if not self._tec["out"]:                                # 그 사이 바로 끄기(차단 · 비상정지)가 껐다
+                raise Rejected("TEC 꺼짐 · %s" % (self.heater_trip or "바로 끄기"))
+            self._tec.update(pct=p, volt=v, by=by)
+            self._tec_safety(p, by)
+            self._publish_heater()
+        return self._heater_reply()
+
+    def tec_set_polarity(self, which, by: str = BY_MANUAL):
+        """단계 시작의 명시 전환(최소 간격을 보지 않는다 · 0 V 에서만). 출력이 꺼져 있으면 극성만 맞춘다."""
+        self._need_tec()
+        if which == linx_mod.COOL and not self.tec_can_cool():
+            return self._heater_reply()
+        with self._heater_lock:
+            if self.tec_pol.cur == which:
+                return self._heater_reply()
+            try:
+                if self._tec["out"]:
+                    self._tec_flip(self._need_psu(), which, self.safety.generation)
+                else:
+                    self.tec_pol.set(which)
+            except meters.VisaError as e:
+                self._tec_fail(e, "극성 전환")
+            except linx_mod.LinxError as e:
+                self._tec_fail(e, "극성 전환")
+            self._publish_heater()
+        return self._heater_reply()
+
+    def _tec_safety(self, p, by=None):
+        """출력 % → 안전 감시: 가열(+)이면 "열선 켜짐"(차단 온도 · 온도 못 읽음 · 연속 최대 시간) · 0 이나 냉각이면 꺼짐."""
+        s = self.safety
+        if p > 0:
+            if s.element_on_t is None:
+                s.element_turned_on(by or self._tec.get("by") or BY_RUN)
+            s.element_full(p >= int(self.cfg["heater_full_pct"]))
+        elif s.element_on_t is not None:
+            s.element_turned_off()
+
+    def tec_off(self, by: str = BY_MANUAL, why: Optional[str] = None, ramp: bool = True):
+        """정상 끄기: (ramp 이고 tec_off_ramp_v_s > 0 이면) 0 V 까지 내림 → 출력 끔 → 차단 릴레이 끔 → 극성 가열.
+        내리는 동안 세대가 바뀌면(비상정지) 거기서 멈춘다(비상정지가 바로 끈다). 오류면 바로 끄기를 시도하고 경보."""
+        self._need_tec()
+        with self._heater_lock:
+            dev = self.tec_psu
+            if not self._tec["out"]:
+                return self._heater_reply()
+            g = self.safety.generation
+            try:
+                rate = float(self.cfg["tec_off_ramp_v_s"]) if ramp else 0.0
+                if dev is not None and dev.is_open:
+                    v = float(dev.v_set)
+                    while rate > 0 and v > 0 and self.safety.gen_ok(g) and self._tec["out"]:
+                        v = max(0.0, v - rate * self.TEC_RAMP_STEP_S)
+                        dev.set_volt(v)
+                        self._tec.update(volt=v, pct=(1 if self._tec["pct"] >= 0 else -1) * 100.0 * v / float(self.cfg["tec_max_volt"]))
+                        self._publish_heater()
+                        if v > 0:
+                            self.sleep(self.TEC_RAMP_STEP_S)
+                    if not self.safety.gen_ok(g) or not self._tec["out"]:
+                        return self._heater_reply()                 # 비상정지 · 바로 끄기가 이미 껐다
+                    dev.set_volt(0.0)
+                    dev.output(False)
+            except meters.VisaError as e:
+                self.state.alarm("tec_io", "TEC 전원 장치 오류 · %s" % str(e)[:40], ALARM, dismiss=True)
+                self.logs.app("TEC 끄기 실패 · %s · 바로 끄기 시도" % e, "error")
+                self.tec_off_urgent("끄기 실패")
+                return self._heater_reply()
+            self._tec_after_off()
+            self.logs.app("TEC 끔 · %s%s" % (why or by, " · 내림 %g V/s" % rate if rate > 0 else ""))
+            self._publish_heater()
+        return self._heater_reply()
+
+    def _tec_after_off(self, relays=True):
+        """출력이 꺼진 뒤: 상태 · 안전 감시를 꺼짐으로 · (relays) 차단 릴레이 끔 · 극성 가열."""
+        self._tec.update(out=False, pct=0.0, volt=0.0)
+        self.safety.heater_released()
+        if not (self._heater_on() or self.heater_fan_pending()):
+            self.state.set("heater_on_since", None)
+        if not relays:
+            return
+        cut = int(self.cfg["tec_cut_relay"])
+        if cut and self.stage.connected and self.stage.relays[cut - 1] is not False:
+            try:
+                self._switch(cut, False, None, prio=0)
+            except Rejected as e:
+                self.state.alarm("tec_off_fail", "TEC 차단 릴레이 끄기 실패 · 전원 장치에서 직접 차단 필요", ALARM)
+                self.logs.app("TEC 차단 릴레이 끄기 실패 · %s" % e, "error")
+        self._tec_pol_home("끈 뒤")
+
+    def tec_off_urgent(self, why: str, cut: bool = True):
+        """바로 끄기(차단 · 비상정지 · 오류 · 종료 · 통신 끊김 · [즉시 끄기]): 잠금을 기다리지 않고 0 V · 출력 끔(짧은 시간 한도).
+        cut = 차단 릴레이도 끈다(비상정지 · 통신 끊김은 보드가 r all 0 · 통신 감시로 끈다 - False). 실패하면 경보(할 일 - 전원 장치에서 직접 차단)."""
+        dev = self.tec_psu
+        was = self._tec["out"]
+        ok = True
+        if dev is not None and dev.is_open:
+            try:
+                dev.off_urgent(1.0)
+            except meters.VisaError as e:
+                ok = False
+                self.state.alarm("tec_off_fail", "TEC 출력 끄기 실패 · 전원 장치에서 직접 차단 필요", ALARM)
+                self.logs.app("TEC 바로 끄기 실패 · %s · %s" % (why, e), "error")
+        self._tec.update(out=False, pct=0.0, volt=0.0)
+        self.safety.heater_released()
+        if not (self._heater_on() or self.heater_fan_pending()):
+            self.state.set("heater_on_since", None)
+        if cut:
+            got = self._heater_lock.acquire(timeout=1.0)            # 릴레이 · 극성은 다른 TEC 순서와 섞이지 않게(못 얻으면 건너뜀 - 출력은 이미 끔)
+            try:
+                if got:
+                    self._tec_after_off(relays=True)
+            finally:
+                if got:
+                    self._heater_lock.release()
+        if was:
+            self.logs.app("TEC 끔 · %s · 바로%s" % (why, "" if ok else " · 끄기 실패"), "warn" if ok else "error")
+        self._publish_heater()
+        return ok
+
+    def _tec_trip(self, cause: str, text: str):
+        """안전 규칙이 TEC 를 끈다(바로). 경보 "TEC 차단 · 까닭"."""
+        short = text.split(" · ")[0]
+        self.heater_trip = "TEC 차단 · %s" % short
+        self.heater_trips += 1
+        self.state.alarm("heater", self.heater_trip, ALARM, dismiss=True)
+        self.safety.element_turned_off()                            # 같은 판정을 되풀이하지 않게(끄기 결과와 상관없이)
+        self.tec_off_urgent("%s (켠 주체 %s)" % (cause, self.safety.heater_by or "?"))
+
+    def manual_tec_on(self):
+        return self.tec_on(BY_MANUAL)
+
+    def manual_tec_off(self):
+        return self.tec_off(BY_MANUAL)
+
+    def manual_tec_off_now(self):
+        """[즉시 끄기]: 언제나 된다(측정 · 순회 중에도). 출력이 꺼져 있어도 전원 장치에 0 V · 출력 끔을 한 번 더 보낸다."""
+        self._need_tec()
+        dev = self.tec_psu
+        if dev is None or not dev.is_open:
+            raise Rejected("전원 장치 연결 안 됨")
+        self.tec_off_urgent("수동 즉시 끄기")
+        return self._heater_reply()
+
+    def manual_tec_power(self, pct):
+        """수동 [적용](−100 ~ 100 % · 출력이 켜진 동안)."""
+        try:
+            p = float(pct)
+        except (TypeError, ValueError):
+            raise Rejected("출력 값 오류")
+        if not -100.0 <= p <= 100.0:
+            raise Rejected("출력은 −100 ~ 100 %")
+        return self.tec_power(p, BY_MANUAL)
+
+    def tec_read(self):
+        """[읽기]: 전원 장치의 전압 · 전류(명령 틀이 비었거나 못 읽으면 —)."""
+        self._need_tec()
+        dev = self._need_psu()
+        v, i = dev.read()
+        self._tec.update(v=v, i=i, t=time.time())
+        self._publish_heater()
+        self.logs.app("수동 측정 · TEC 전압 %s · 전류 %s" % ("—" if v is None else "%.3f V" % v, "—" if i is None else "%.3f A" % i))
+        return {"v": v, "i": i, "heater": dict(self.state.get("heater"))}
+
+    def _tec_view(self):
+        t = self._tec
+        pol = self.tec_pol.cur
+        return {"output": bool(t["out"]), "pct": round(float(t["pct"]), 1), "polarity": pol, "polarity_text": linx_mod.POL_NAME.get(pol, "모름"),
+                "volt_set": round(float(t["volt"]), 3), "v_read": t["v"], "i_read": t["i"], "read_t": t["t"],
+                "max_volt": float(self.cfg["tec_max_volt"]), "max_c": float(self.cfg["tec_max_c"]), "can_cool": self.tec_can_cool(),
+                "mode": self.tec_pol.mode, "problem": self.tec_problem() or ""}
+
+    # ------------------------------------------------------------------
     # 히트건 감시 · 온도
     # ------------------------------------------------------------------
     def feed_temperature(self, value: Optional[float], now: Optional[float] = None):
@@ -1311,7 +1815,10 @@ class Controller:
         """안전 판단(열선) + 송풍 늦게 끄기. 감시 스레드(0.25 초마다) · 측정의 온도 읽기 · 시험이 부른다."""
         trip = self.safety.heater_trip(now)
         if trip:
-            self._heater_trip_off(*trip)
+            if self.tec_mode():
+                self._tec_trip(*trip)
+            else:
+                self._heater_trip_off(*trip)
         if self._boot_until is not None and self.clock() >= self._boot_until:
             self._boot_done()
         due = self._fan_off_at
@@ -1771,7 +2278,17 @@ class Controller:
                 return {"reply": dev.raw(line)}
             except meters.VisaError as e:
                 raise Rejected(str(e))
-        raise Rejected("대상은 stage · k2110 · k2450 중 하나")
+        if target == "psu":                                         # TEC 전원 장치: 조회(…?)만 - 전압 · 출력은 TEC 버튼으로
+            dev = self.tec_psu
+            if dev is None or not dev.is_open:
+                raise Rejected("장비 연결 안 됨")
+            if not meter_raw_ok(target, line):
+                raise Rejected(RAW_METER_NO)
+            try:
+                return {"reply": dev.raw(line)}
+            except meters.VisaError as e:
+                raise Rejected(str(e))
+        raise Rejected("대상은 stage · k2110 · k2450 · psu 중 하나")
 
     # ------------------------------------------------------------------
     # 카메라 · 설정 공개 · 자동 연결 · 계속 읽기
@@ -1867,6 +2384,8 @@ class Controller:
         """설정 바꾸기(전체 설정 · 조건 창 - PUT /api/settings). 측정 중에는 거절한다(측정이 쓰는 값이 도중에 바뀌지 않게).
         값 하나하나의 검증(ConfigError) + 조합 검사(config.problems)를 통과해야 저장한다. 조합 검사는 "이번 변경으로 새로 생기는 문제" 만 거절한다 -
         예전 파일에 이미 있던 문제 때문에 다른 값을 못 고치는 일이 없게(그 문제는 측정 시작이 막는다)."""
+        if "heat_source" in (patch or {}) and patch["heat_source"] != self.cfg["heat_source"] and self._heat_busy():
+            raise Rejected("가열 장치 사용 중 · 끈 뒤 변경")
         if self.run_active():
             raise Rejected("측정 중 실행 불가")
         if self.temptest.active:
@@ -1907,8 +2426,24 @@ class Controller:
                 self.logs.app("열선 출력 방식 · %s" % self.stage.method_text())
             except Rejected as e:
                 self.logs.app("열선 출력 방식 보내기 실패 · %s" % e, "warn")
+        if "heat_source" in new and new["heat_source"] != old["heat_source"]:
+            self.logs.app("가열 장치 · %s → %s" % (config_mod.SOURCE_NAME.get(old["heat_source"], old["heat_source"]),
+                                                config_mod.SOURCE_NAME.get(new["heat_source"], new["heat_source"])))
+            if new["heat_source"] != "tec":                          # 히트건으로: TEC 장치는 닫는다(출력은 이미 꺼져 있다 - 위에서 거절)
+                self.disconnect_tec_psu()
+                self.disconnect_tec_pol()
+            else:
+                self.state.clear_alarm("fw_heat")
+            self.safety.heater_released()
+        if any(k in new and new[k] != old[k] for k in ("heat_source", "tec_polarity_mode", "tec_max_volt", "tec_max_c", "tec_cool_use")):
+            self._publish_heater()
         self.temptest.publish()                                     # 온도 시험 창의 열 모델 · 예상 줄도 새 설정으로(시험을 시작해야 바뀌던 일)
         return {}
+
+    def _heat_busy(self) -> bool:
+        """가열 장치를 바꾸면 안 되는 때: 측정 · 온도 시험 · 순회 중 · 히트건(송풍 · 열선 · 송풍 끄기 대기) · TEC 출력 켜짐."""
+        return bool(self.run_active() or self.temptest.active or self.tour.active or self._heater_on() or self.heater_fan_pending()
+                    or self._tec["out"] or self._heater_starting)
 
     CHANGE_MAX = 12                                                # 설정 변경 로그: 한 줄에 이만큼(넘으면 "외 n개")
     CHANGE_CLIP = 60                                               # 긴 값은 이 글자 수에서 자른다
@@ -1963,6 +2498,10 @@ class Controller:
             return
         steps = (("스테이지", self.connect_stage), ("온도계", lambda: self.connect_meter("k2110")),
                  ("저항계", lambda: self.connect_meter("k2450")), ("카메라", self.connect_camera))
+        if self.tec_mode():                                         # 가열 장치 TEC 일 때만: 전원 장치 · (LINX 면) 극성 보드
+            steps += (("전원 장치", self.connect_tec_psu),)
+            if self.cfg["tec_polarity_mode"] == "linx":
+                steps += (("극성 보드", self.connect_tec_pol),)
         for name, fn in steps:
             try:
                 fn()
@@ -1971,7 +2510,8 @@ class Controller:
             except Exception as e:                                  # noqa: BLE001 - 한 장비의 예상 밖 오류가 다른 장비 연결을 막지 않는다
                 self.logs.app("자동 연결 오류 · %s · %s: %s" % (name, type(e).__name__, e), "error")
                 self.logs.exc("자동 연결 · %s" % name)
-                self.state.set_device({"스테이지": "stage", "온도계": "k2110", "저항계": "k2450", "카메라": "camera"}[name], "오류", str(e)[:60])
+                self.state.set_device({"스테이지": "stage", "온도계": "k2110", "저항계": "k2450", "카메라": "camera",
+                                       "전원 장치": "psu", "극성 보드": "tecpol"}[name], "오류", str(e)[:60])
 
     def monitor(self, on: bool):
         """1 초마다 계속 읽기: 온도 · 저항을 state 로 보낸다. 비상정지면 멈춘다."""
@@ -2061,7 +2601,7 @@ class Controller:
                         self.state.set_device("k2110", "연결", "", dev.addr)
                 except meters.VisaError as e:
                     self.state.set_device("k2110", "오류", str(e), dev.addr)
-            busy = self._heater_on() or self.heater_fan_pending() or self.heaterlog.tail_open()     # 히트건 기록 중이면 촘촘히
+            busy = self._heater_on() or self.heater_fan_pending() or self._tec["out"] or self.heaterlog.tail_open()     # 히트건 · TEC 기록 중이면 촘촘히
             time.sleep(float(self.cfg["temp_test_interval_s"]) if busy else 1.0)
 
     def run_command(self, name: str, args: Optional[dict] = None):
@@ -2463,6 +3003,8 @@ class Controller:
             self._shut = True
         self._stop_jobs("종료")                                     # 측정 중에 닫으면 측정부터 멈춘다(정리: 히트건 · 출력 · 쿨러 끔 → 핀 맨 위 · 파일 닫기)
         self._alive = False
+        if self._tec["out"] or self.tec_psu is not None:            # TEC 바로 끄기(차단 · 극성 릴레이는 아래 릴레이 끄기가)
+            self.tec_off_urgent("종료", cut=False)
         self._heater_why = "종료"
         try:
             if self.stage.connected:
@@ -2481,6 +3023,11 @@ class Controller:
             self.logs.exc("종료 · 위치 저장")
         for kind in ("k2450", "k2110"):
             self._close_meter(kind)
+        for close in (self._close_psu, self._close_pol):
+            try:
+                close("종료")
+            except Exception as e:                                  # noqa: BLE001 - 닫기는 계속한다
+                self.logs.app("종료 · TEC 장치 닫기 실패 · %s" % e, "error")
         self.camera.close()
         self.stage.disconnect()
         self.heaterlog.close()
@@ -2495,6 +3042,8 @@ COMMANDS = {
     "relay_on": "relay_on", "relay_off": "relay_off", "relays_off": "relays_off",
     "heater_on": "manual_heater_on", "heater_off": "manual_heater_off", "heater_element": "manual_heater_element",
     "heater_power": "manual_heater_power", "heater_off_now": "manual_heater_off_now",
+    "connect_tec_psu": "connect_tec_psu", "disconnect_tec_psu": "disconnect_tec_psu", "connect_tec_pol": "connect_tec_pol", "disconnect_tec_pol": "disconnect_tec_pol",
+    "tec_on": "manual_tec_on", "tec_off": "manual_tec_off", "tec_off_now": "manual_tec_off_now", "tec_power": "manual_tec_power", "tec_read": "tec_read",
     "read_temp": "read_temp", "read_resistance": "read_resistance", "read_pair": "read_pair", "raw": "raw",
     "estop_release": "estop_release", "alarm_clear": "alarm_clear",
     "contact_find": "contact_find", "contact_save": "contact_save", "contact_save_here": "contact_save_here", "contact_lower": "contact_lower",
@@ -2521,16 +3070,16 @@ COMMANDS = {
 # 온도 시험 중에 거절하는 명령: 자동 측정 · 접촉 탐색 · 쿨러 [켜 보기] · 히트건 수동 버튼 · 개별 릴레이 버튼(시험이 히트건 · 쿨러를 쓴다).
 # [전체 끄기] 는 시험을 [정지] 한 뒤 끈다(끄기는 언제나 된다). 비상정지는 명령 줄을 거치지 않는다.
 TEMPTEST_BLOCKED = {"run_start", "run_resume", "run_one", "contact_find", "cooler_only", "heater_on", "heater_off", "heater_element", "heater_power",
-                    "relay_on", "relay_off"}
+                    "relay_on", "relay_off", "tec_on", "tec_off", "tec_power", "connect_tec_psu", "disconnect_tec_psu", "connect_tec_pol", "disconnect_tec_pol"}
 
 
 # 측정 중에도 되는 명령(읽기 · 측정 조작 · 경보 지우기). 그 밖의 명령은 측정 중에 거절한다. 비상정지는 명령 줄을 거치지 않는다.
-RUN_ALLOWED = {"heater_off_now", "move_plan", "quit_plan", "app_quit", "estop_release", "alarm_clear", "motion_stop", "run_start", "run_stop", "run_skip", "run_pause_after", "run_resume", "run_one", "run_requeue",
+RUN_ALLOWED = {"heater_off_now", "tec_off_now", "move_plan", "quit_plan", "app_quit", "estop_release", "alarm_clear", "motion_stop", "run_start", "run_stop", "run_skip", "run_pause_after", "run_resume", "run_one", "run_requeue",
                "sample_rename", "batch_set", "result_open_folder", "result_nas_copy", "log_bundle"}
 
 # 자동 순회 중에도 되는 명령(읽기 · 순회 정지 · 이동 정지 · 경보 지우기 · 확인 창). 손으로 하는 이동 · 릴레이 · 측정 · 설정은 막는다(측정 중과 같은 방식).
 # 이동 패드 [정지](motion_stop)도 순회를 끝낸다(세대가 바뀌면 남은 단계를 버리고 핀 맨 위). 비상정지는 명령 줄을 거치지 않는다.
-TOUR_ALLOWED = {"tour_stop", "motion_stop", "heater_off_now", "move_plan", "quit_plan", "app_quit", "estop_release", "alarm_clear",
+TOUR_ALLOWED = {"tour_stop", "motion_stop", "heater_off_now", "tec_off_now", "move_plan", "quit_plan", "app_quit", "estop_release", "alarm_clear",
                 "result_open_folder", "result_nas_copy", "temptest_open_folder", "log_bundle"}
 
 

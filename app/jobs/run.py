@@ -44,9 +44,9 @@ from app import imgio
 from app.devices import meters
 from app.jobs import analysis, files
 from app.jobs import heater as heater_mod
-from app.jobs.heater import LineControl, RelayHeater, Stall
+from app.jobs.heater import LineControl, RelayHeater, Stall, make_heater
 from app.devices.stage import FW_NEED
-from app.safety import Rejected
+from app.safety import Rejected, TecError
 from app.state import ALARM, NOTICE
 
 STAGES = ("이동", "접촉", "냉각", "가열", "냉각", "저장")
@@ -71,8 +71,13 @@ COND_KEYS = ("meter_volt", "meter_four_wire", "meter_avg_count", "meter_nplc", "
              "run_fan_during_cool", "heater_start_gap_s", "heater_fan_after_s", "run_cool_mode", "run_cool_rate_c_min", "heater_lead_c",
              "heater_lead_filter_s", "heater_lead_hold_s", "heater_max_pct", "heater_full_pct", "heater_pwm_period_ms", "heater_timing", "heater_sync", "heater_phase_off", "heater_trim_ppm", "heater_rotate_pm",
              "run_rate_by", "run_heat_time_s", "run_cool_time_s",
-             "heat_model_k", "heat_model_tau_s", "heat_model_theta_s", "heat_curve", "heater_tc_s", "heater_pi_filter_s", "heater_jump_c", "heater_turn_s", "reversal_c")
+             "heat_model_k", "heat_model_tau_s", "heat_model_theta_s", "heat_curve", "heater_tc_s", "heater_pi_filter_s", "heater_jump_c", "heater_turn_s", "reversal_c",
+             "heat_source", "tec_max_c", "tec_max_volt", "tec_cool_use", "tec_cool_max_pct", "tec_precool_pct", "tec_flip_pct", "tec_flip_min_s", "tec_flip_wait_s",
+             "tec_off_ramp_v_s", "tec_polarity_mode", "tec_curve", "tec_model_k", "tec_model_tau_s", "tec_model_theta_s")
+# 가열 장치(heat_source)는 측정 조건이다 - 키가 없는 예전 기록은 히트건. TEC 측정의 cond 는 config.heat_cd 로 만든다(heat_curve · heat_model_* 에 TEC 값이 들어간다)
 CONTROL_HEADER = ("회차", "단계", "경과(s)", "온도(°C)", "저항(Ω)", "목표 온도(°C)", "열선 출력(%)", "송풍", "온도 1(°C)", "온도 2(°C)", "한도", "전류(A)", "전압(V)")
+CONTROL_HEADER_TEC = CONTROL_HEADER + ("극성", "TEC 전압(V)")
+# 가열 장치 TEC 측정의 control.csv: 앞 열은 같고(열선 출력 = TEC 출력 % · 부호 있음 · 송풍 = 출력 켜짐) 끝에 극성(가열 · 냉각) · 보낸 전압. 히트건 측정은 예전 그대로(13열)
 # <이름>_<전압>V_control.csv 의 첫 줄 · 온도 = (온도 1 + 온도 2) ÷ 2(저항 앞 · 뒤에 잰 온도 - 읽기 시점 맞추기) ·
 # 한도 = 1 이면 그 점의 저항은 전류 한도에 닿은 값(버리지 않고 기록 · .dat 는 LabVIEW 형식 그대로라 표시 없음) ·
 # 전류 = 읽은 전류 · 전압 = 장비가 되읽은 실제 전압(못 읽으면 빈 칸 - 저항은 설정 전압 ÷ 전류 그대로). 예전 파일(열 11개)은 앞 열만 읽는 쪽이 그대로 읽는다
@@ -239,7 +244,7 @@ class Runner:
 
     def __init__(self, ctrl):
         self.c = ctrl
-        self.heater = RelayHeater(ctrl)
+        self.heater = RelayHeater(ctrl)                             # 시작 · 재개 때 가열 장치(heat_source)에 맞게 다시 만든다(make_heater)
         self._lock = threading.RLock()
         self._th = None
         self._busy = False                          # 측정 스레드가 도는 중(active)
@@ -330,9 +335,8 @@ class Runner:
                 if not used:
                     raise Rejected("해당 샘플 없음")
             heater = bool(c.cfg["run_heater_use"])                 # 끄면 기록 모드: 히트건에만 필요한 조건(펌웨어 열선 출력 · 전원 맞춤 · 쿨러 배치)은 보지 않는다
-            if heater and c.stage.connected and not c.stage.heat_capable:      # 열선 출력 % 제어가 필요하다
-                raise Rejected(FW_NEED)
-            why = c.sync_problem() if heater else ""               # 전원 맞춤 기준을 골랐는데 잠기지 않았다
+            tec = config_mod.is_tec(c.cfg)
+            why = self._heat_problem(heater, tec)
             if why:
                 raise Rejected(why)
             miss = self.gate(heater, used)
@@ -352,8 +356,9 @@ class Runner:
             c.k2450_begin_run()                                     # 연속 측정을 끄고 K2450 사용권을 얻는다(측정이 끝나면 _main 이 놓는다)
             try:
                 self._how = (kind, "지금 설정")                      # 로그 "측정 시작" 줄: 누른 버튼 · 조건 출처
-                self.cond = {k: c.cfg[k] for k in COND_KEYS}
-                if heater and c.stage.heat_capable:
+                self.cond = config_mod.heat_cd({k: c.cfg[k] for k in COND_KEYS})     # TEC 면 TEC 표 · 모델을 heat_curve · heat_model_* 이름으로
+                self.heater = make_heater(c)
+                if heater and c.stage.heat_capable and not tec:
                     c.heater_method_restore()                       # 설정의 열선 출력 방식으로(맞추기 · 수동이 바꿨을 수 있다)
                 if heater:
                     heat_notices(c, self.cond, "run_interval_s", "측정")
@@ -415,9 +420,10 @@ class Runner:
             raise Rejected(empty)
         now = {s["id"]: s for s in c.prep.samples}
         heater = bool(self.cond.get("run_heater_use", True))         # 이어서 재는 것은 이 측정의 방식(기록 모드면 히트건 조건을 보지 않는다)
-        if heater and c.stage.connected and not c.stage.heat_capable:
-            raise Rejected(FW_NEED)
-        why = c.sync_problem() if heater else ""
+        tec = config_mod.is_tec(self.cond)
+        if heater and tec != config_mod.is_tec(c.cfg):              # 한 측정 안에서 가열 장치가 섞이지 않게
+            raise Rejected("가열 장치 바뀜 · 새로 측정 필요")
+        why = self._heat_problem(heater, tec)
         if why:
             raise Rejected(why)
         miss = self.gate(heater, [])                                # 쿨러 빈 칸은 아래에서 이 측정의 조건(cond)으로 본다
@@ -442,6 +448,7 @@ class Runner:
             raise Rejected(bad[0])
         c.k2450_begin_run()
         try:
+            self.heater = make_heater(c)
             self._how = (kind, "기록의 조건")
             self._apply_resume(ch)
             for i in plan:                                          # 여기부터 상태를 바꾼다(검사를 모두 지났다)
@@ -459,6 +466,17 @@ class Runner:
             c.k2450_end_run()
             raise
         return {"n": len(plan)}
+
+    def _heat_problem(self, heater, tec):
+        """가열 장치 쪽 시작 조건: 히트건 = 펌웨어 열선 출력 · 전원 맞춤 · TEC = 전원 장치 · 극성 장치. 기록 모드(heater False)는 보지 않는다."""
+        c = self.c
+        if not heater:
+            return ""
+        if tec:
+            return c.tec_problem() or ""
+        if c.stage.connected and not c.stage.heat_capable:          # 열선 출력 % 제어가 필요하다
+            return FW_NEED
+        return c.sync_problem() or ""                               # 전원 맞춤 기준을 골랐는데 잠기지 않았다
 
     def rest_ids(self):
         """[나머지 측정] 이 잴 샘플 id(순서대로) - 서버 동작 · 화면 개수(view rest) · 확인 창이 같이 쓴다.
@@ -697,6 +715,10 @@ class Runner:
             try:
                 self._measure(it, g)
                 it["status"] = DONE
+            except TecError as e:                                   # TEC 전원 장치 · 극성 보드 오류: 장비 오류 - 측정 전체를 멈춘다(끄기 · 경보는 Controller 가 했다)
+                if not c.safety.gen_ok(g) or c.safety.locked or self._estop:
+                    raise Halt("estop")
+                raise RunAbort(str(e))
             except Rejected as e:                                   # 안전 규칙 · 스테이지가 거절했다
                 if not c.safety.gen_ok(g) or c.safety.locked or self._estop:
                     raise Halt("estop")
@@ -725,7 +747,7 @@ class Runner:
             c.logs.exc("측정 · 샘플 %s" % it["name"])
         finally:
             self.feeding = False
-            self._cleanup(estop=bool(halt and halt.kind == "estop") or c.safety.locked)
+            self._cleanup(estop=bool(halt and halt.kind == "estop") or c.safety.locked, normal=it["status"] == DONE)
             it["t1"] = time.time()
             self._close_files(it)
             if not self.cond.get("run_heater_use", True):          # 기록 모드: 저항–시간 요약(가열 · 냉각 요약은 없음)
@@ -838,6 +860,8 @@ class Runner:
             T0 = self._read_temp()                                  # 켜기 직전 온도(측정이 켤 때는 방금 읽은 온도가 있어야 한다 · 목표선과 진행률의 시작점)
             self._T_amb = T0 if T0 is not None else start_c         # 앞먹임의 "시작 주위 온도"(가열 · 냉각이 같이 쓴다)
             self._check(g)
+            if self.heater.is_tec:
+                self.heater.polarity("heat")                        # 단계 시작의 명시 전환(0 V 에서 · 최소 간격 무시)
             if not (cd.get("run_heat_mode", "full") == "ramp" and self.heater.fan_on and not self.heater.fan_pending):
                 self.heater.on()                                    # 계속 가열 · 송풍 꺼짐: 송풍이 꺼져 있으면 열선 → 송풍, 켜져 있으면 열선만
             # 가열 속도 제어 · 스테이션이 켜진 채: 열선을 켜지 않는다(r 10 1 → 펌웨어 100 % 가 첫 출력 결정까지 한 회차 남는다) -
@@ -850,7 +874,7 @@ class Runner:
                 self.heater.element(False)                          # 가열 끝: 열선 끔(출력 0)
                 self._elog(it, c.clock(), 0)
             ramp_cool = cd.get("run_cool_mode", "free") == "ramp" and reached     # 안전 규칙이 가열을 끊었으면 그 회차는 자연 냉각(열선을 다시 켜지 않는다)
-            if not ramp_cool and not cd.get("run_fan_during_cool", True):
+            if not ramp_cool and not cd.get("run_fan_during_cool", True) and not self.heater.is_tec:     # TEC 자연 냉각은 출력을 켠 채 0 V
                 self.heater.off()                                   # 송풍은 열선 끈 뒤 heater_fan_after_s 에 꺼진다
             cut = None if reached else (self._heat_cut or "안전 규칙")
             # ---- 5 냉각 ----
@@ -865,7 +889,8 @@ class Runner:
                 s0 = (config_mod.heat_rate_c_min(cd) / 60.0 if cd.get("run_heat_mode", "full") == "ramp" and float(cd.get("run_heat_hold_s", 0.0)) <= 0
                       else 0.0)                                     # 방향 전환: 바로 앞 가열 목표선의 기울기에서
                 ctl = LineControl(self.heater, cd, self._last_T if self._last_T is not None else off_c, end_c, -1, now,
-                                  config_mod.cool_rate_c_min(cd), T_amb=self._T_amb, on_change=lambda t, pct: self._elog(it, t, pct), slope0=s0)
+                                  config_mod.cool_rate_c_min(cd), T_amb=self._T_amb, on_change=lambda t, pct: self._elog(it, t, pct), slope0=s0,
+                                  u_min=self._cool_umin())
             _T, stalled = self._loop(it, g, phase=1, with_r=True, done=lambda t, now: t < end_c, stall=True, peak=peak,
                                      frac=lambda t: _frac_down(peak["t"] if peak["t"] is not None else t, end_c)(t), what="냉각", ctl=ctl)
             self.heat = None
@@ -880,6 +905,13 @@ class Runner:
                 raise SampleFail("가열 중단 · %s" % cut)
         # ---- 7 저장 ---- (출력 끔 · 쿨러 끔 · 핀 맨 위 · 파일 닫기 · NAS 복사는 _one 의 정리가 한다)
         self._set(5, "저장 중", 0.5)
+
+    def _cool_umin(self):
+        """냉각 목표선의 출력 아래 한계: TEC 이고 냉각 극성을 쓸 수 있으면 −tec_cool_max_pct(부호 있는 출력) · 그 밖은 0."""
+        h = self.heater
+        if h.is_tec and h.can_cool and self.cond.get("tec_cool_use", True):
+            return -float(self.cond.get("tec_cool_max_pct", 100))
+        return 0.0
 
     def _contact_check(self, it, cd):
         """접촉 확인(contact_check - 고정 높이일 때만): 내린 뒤 잰 저항으로 judge_fixed. off 면 기록만(판정 없음).
@@ -954,6 +986,14 @@ class Runner:
         송풍이 꺼져 있으면: 온도 > 차단 온도 − STATION_KICK_C 면 히트건을 끈 채 쿨러로 먼저 식힘(정체면 StartTempAbort) → 온도 읽기 → 켜기 → 바로 출력 0 %
         (유지 중이면 Controller 가 기억했다가 끝날 때 적용) → 유지가 끝날 때까지 측정 간격마다 온도만 읽음 → 출력 0 % 확인."""
         c, h = self.c, self.heater
+        if h.is_tec:                                                # TEC: 출력 켬(가열 극성 · 0 V) - 켠 직후 튐 · 유지가 없다
+            self._check(g)
+            self._read_temp()
+            if not h.is_on:
+                h.on()
+            elif abs(h.pct) > 0.05:
+                h.power(0)
+            return
         if h.fan_on:
             if h.fan_pending:
                 self._check(g)
@@ -992,9 +1032,18 @@ class Runner:
         T = self._read_temp()
         if T is not None and T <= start_c:
             return
+        h = self.heater
+        cool = h.is_tec and h.can_cool and self.cond.get("tec_cool_use", True)     # TEC: 냉각 극성 −tec_precool_pct 로 식힌 뒤 0 V(LabVIEW 2 V 예비 냉각)
         self._set(2, "%g °C 까지 냉각" % start_c)
-        T, stalled = self._loop(it, g, phase=None, with_r=False, done=lambda t, now: t <= start_c, stall=True,
-                                frac=_frac_down(T if T is not None else start_c, start_c), what="시작 전 냉각")
+        if cool:
+            h.polarity("cool")
+            h.power(-float(self.cond.get("tec_precool_pct", 15)))
+        try:
+            T, stalled = self._loop(it, g, phase=None, with_r=False, done=lambda t, now: t <= start_c, stall=True,
+                                    frac=_frac_down(T if T is not None else start_c, start_c), what="시작 전 냉각")
+        finally:
+            if cool and h.is_on:
+                h.power(0)
         if stalled:
             raise StartTempAbort("%s · 현재 %.1f °C" % (START_TEMP_TEXT, T))
 
@@ -1162,11 +1211,16 @@ class Runner:
         c = self.c
         t_rel = c.clock() - (self._t_rec or c.clock())
         f3 = lambda v: "" if v is None else "%.3f" % v                             # noqa: E731
-        pct = "" if phase == 2 else "%.1f" % c.heater_pct()          # 기록 모드: 목표 온도 · 열선 칸은 비움
+        tec = self.heater.is_tec
+        pct = "" if phase == 2 else "%.1f" % (self.heater.pct if tec else c.heater_pct())     # 기록 모드: 목표 온도 · 열선 칸은 비움 · TEC 는 부호 있는 출력 %
         cur, vm = getattr(self, "_pt_iv", (None, None))
         g = lambda v: "" if v is None else "%.6E" % v                               # noqa: E731
-        ctl = "%d,%s,%.2f,%s,%s,%s,%s,%d,%s,%s,%d,%s,%s\r\n" % (self.cycle, PHASE_NAME.get(phase, "냉각"), t_rel, files.fmt_e(T), files.fmt_e(R),
-                                                             f3(sp), pct, 1 if c._fan_on() else 0, f3(T1), f3(T2), 1 if trip else 0, g(cur), g(vm))
+        ctl = "%d,%s,%.2f,%s,%s,%s,%s,%d,%s,%s,%d,%s,%s" % (self.cycle, PHASE_NAME.get(phase, "냉각"), t_rel, files.fmt_e(T), files.fmt_e(R),
+                                                         f3(sp), pct, 1 if (self.heater.is_on if tec else c._fan_on()) else 0, f3(T1), f3(T2), 1 if trip else 0, g(cur), g(vm))
+        if tec:                                                     # 끝 열: 극성 · 보낸 전압(히트건 측정에는 이 열이 없다)
+            tv = c._tec_view()
+            ctl += ",%s,%.3f" % ("" if tv["polarity"] is None else tv["polarity_text"], tv["volt_set"])
+        ctl += "\r\n"
         if phase != 2 and len(it.setdefault("_tl", [])) < MAX_POINTS:
             it["_tl"].append((round(t_rel, 3), float(T), None if sp is None else float(sp), phase, self.cycle))     # 요약(점 수 · 속도 · 역전 · 목표선 차이)용
         try:
@@ -1243,8 +1297,8 @@ class Runner:
         t0 = c.clock()
         trips0 = c.heater_trips
         self._heat_cut = None                                       # 안전 규칙이 가열을 끊은 까닭(False 를 돌려줄 때)
-        if not ramp and int(cd["heater_max_pct"]) < 100:
-            self.heater.power(cd["heater_max_pct"])                 # 계속 가열: 최대 출력
+        if not ramp and (self.heater.is_tec or int(cd["heater_max_pct"]) < 100):
+            self.heater.power(cd["heater_max_pct"])                 # 계속 가열: 최대 출력(TEC 는 켜기가 0 V 라 언제나)
         self._elog(it, t0, self.heater.pct)                         # 열선 출력을 바꾼 때 - run.json element_log
         acc = {"on": 0.0, "last": (t0, self.heater.pct)}            # 최대 출력으로 환산한 열선 켜진 시간의 합 · (온도를 읽은 시각, 그때 출력 %)
 
@@ -1309,6 +1363,8 @@ class Runner:
                 if ctl is not None:
                     try:
                         ctl.decide(Tc, sp, now)                     # 출력 %(PI + 앞먹임) - 바꾸면 changed 가 기록한다
+                    except TecError:
+                        raise                                       # 장비 오류(측정 전체 멈춤)
                     except Rejected as e:                           # 안전 규칙이 켜기를 거절했다(온도 못 읽음 · 차단 온도 …) - 비상정지면 _check 가 멈춘다
                         self._check(g)
                         c.logs.app("샘플 %s · 열선 켜기 거절 · %s" % (it["name"], e), "warn")
@@ -1364,6 +1420,8 @@ class Runner:
                 if ctl is not None:
                     try:
                         ctl.decide(Tc, sp, now)
+                    except TecError:
+                        raise
                     except Rejected as e:
                         self._check(g)
                         ctl = self._ctl_off(it, "냉각 중 열선 켜기 거절 · %s" % e)
@@ -1408,7 +1466,7 @@ class Runner:
         """히트건(송풍 · 열선)이 모두 꺼질 때까지 기다린다: 열선을 끄고, 송풍은 열선 끈 뒤 heater_fan_after_s 에 감시가 끈다.
         끄기를 기다리는 것도 없는데 켜져 있으면(끄기 실패) 측정을 멈춘다 - 히트건이 켜진 채 X · Y 로 움직이지 않는다."""
         c = self.c
-        if not self.heater.is_on:
+        if self.heater.is_tec or not self.heater.is_on:             # TEC 는 X · Y 이동을 막지 않는다(정리가 이미 껐다)
             return
         self.heater.off()
         interval = float(self.cond["run_interval_s"])
@@ -1447,13 +1505,18 @@ class Runner:
                 out.append(s["name"])
         return out
 
-    def _cleanup(self, estop):
+    def _cleanup(self, estop, normal=False):
         """어떤 끝에서도: 히트건 끔(열선 바로 · 송풍은 열선 끈 뒤 heater_fan_after_s) → K2450 출력 끔 → 쿨러 끔 → (비상정지가 아니면) 핀 맨 위.
         송풍이 늦게 꺼지는 것은 기다리지 않는다(Controller 감시가 끈다 - 다음 샘플의 이동이 꺼질 때까지 기다린다)."""
         c = self.c
         self.heat = None
         try:
-            if c.stage.connected:
+            if self.heater.is_tec:                                  # TEC: 정상 끝 = 내림 · 차단 · 비상정지 · 오류 · 중지 = 바로
+                if normal and not estop:
+                    self.heater.off()
+                else:
+                    self.heater.off_now("측정 %s" % ("비상정지" if estop else "중단"))
+            elif c.stage.connected:
                 self.heater.off()
         except Rejected as e:
             c.state.alarm("heater_off_fail", "히트건 끄기 실패 · 전원 직접 차단 필요", ALARM)
@@ -1489,7 +1552,7 @@ class Runner:
                 it["files"].append(mp.name)
                 xp = self.folder / files.control_name(fname, volt)
                 self._fx = open(xp, "w", encoding="utf-8-sig", newline="")
-                self._fx.write(",".join(CONTROL_HEADER) + "\r\n")
+                self._fx.write(",".join(CONTROL_HEADER_TEC if self.heater.is_tec else CONTROL_HEADER) + "\r\n")
                 self._t_rec = self.c.clock()
                 it["files"].append(xp.name)
             cp = self.folder / files.cycle_name(fname, volt, cyc)
@@ -1603,7 +1666,9 @@ class Runner:
                             "가열 목표선 차이 최대(°C)", "냉각 목표선 차이 최대(°C)",
                             "가열 흔들림(°C)", "냉각 흔들림(°C)", "가열 흔들림 폭(°C)", "냉각 흔들림 폭(°C)",
                             "가열 흔들림 주기(s)", "냉각 흔들림 주기(s)", "가열 흔들림 진폭(°C)", "냉각 흔들림 진폭(°C)"]
-                           + [x[1] for x in HOLD_COLS] + ["읽기 방식", "점 주기(s)", "실제 전압 어긋난 점 수"])
+                           + [x[1] for x in HOLD_COLS] + ["읽기 방식", "점 주기(s)", "실제 전압 어긋난 점 수"]
+                           + (["가열 장치"] if tec else []))
+                tec = config_mod.is_tec(self.cond)                  # 가열 장치 TEC 측정만 끝에 "가열 장치" 열(히트건 측정은 예전 그대로)
                 sync = self._sync()
                 mode_txt = "동시" if sync else "순차"                 # 점 주기: 동시 = 샘플의 점 주기 중앙값 · 순차 = 측정 간격
                 for n, i in enumerate(self.order):
@@ -1620,7 +1685,8 @@ class Runner:
                                   for ph in ("heat", "cool")]
                                + [e(((s.get("hold") or {}).get(k))) for k, _name in HOLD_COLS]      # 기록 모드 요약(가열 측정은 빈 칸)
                                + [mode_txt, e((s.get("sync") or {}).get("period_s")) if sync else e(float(self.cond["run_interval_s"])),
-                                  int(it.get("volt_bad_n") or 0)])
+                                  int(it.get("volt_bad_n") or 0)]
+                               + (["TEC"] if tec else []))
         except OSError as e:
             self.c.logs.app("summary.csv 저장 실패 · %s" % e, "error")
 
@@ -1707,9 +1773,14 @@ def cond_text(v):
     if heater:
         cool = {"zone": "샘플 아래 구역", "all": "전체", "none": "사용 안 함"}.get(g("run_cooler_mode"), str(g("run_cooler_mode")))
         parts.append("쿨러 %s · 가열 중 쿨러 %s" % (cool, "켬" if g("run_cooler_during_heat") else "끔"))
-        parts.append("히트건 사용 · 가열 %s" % g("run_heat_mode"))
+        if g("heat_source") == "tec":
+            parts.append("가열 사용 · TEC · 가열 %s · 최대 %g V · 차단 %g °C · 냉각 극성 %s" % (
+                g("run_heat_mode"), float(g("tec_max_volt", 14.0)), float(g("tec_max_c", 100.0)),
+                "%d %%" % int(g("tec_cool_max_pct", 100)) if g("tec_cool_use", True) and g("tec_polarity_mode") != "none" else "안 씀"))
+        else:
+            parts.append("히트건 사용 · 가열 %s" % g("run_heat_mode"))
     else:
-        parts.append("히트건 사용 안 함 · 기록 %g s" % float(g("run_hold_s", 60.0)))
+        parts.append("%s 사용 안 함 · 기록 %g s" % ("가열" if g("heat_source") == "tec" else "히트건", float(g("run_hold_s", 60.0))))
     cz = g("contact_z_mm")
     parts.append("접촉 높이 %s" % ("없음" if cz is None else "%.3f" % float(cz)))
     return " · ".join(parts)
@@ -1733,7 +1804,8 @@ def heat_notices(c, cd, interval_key, who):
     """측정 · 온도 시험 시작 때 주의(막지 않는다): 열 모델이나 출력별 온도 표가 없으면 "[히트건 맞추기] 필요" · 설정 속도가 최대 속도 표의 그 구간 최대보다 빠르면 그 구간."""
     m = heater_mod.ThermalModel(cd)
     if not m.measured or not m.has_curve:
-        c.state.alarm("heat_model", "열 모델 없음 · 온도 시험 [히트건 맞추기] 필요", NOTICE, dismiss=True)
+        c.state.alarm("heat_model", "TEC 열 모델 없음 · 온도 시험 [환경 맞추기] 필요" if config_mod.is_tec(cd) else "열 모델 없음 · 온도 시험 [히트건 맞추기] 필요",
+                      NOTICE, dismiss=True)
     else:
         c.state.clear_alarm("heat_model")
     sp = c.calib.d.get("speed_max") or {}

@@ -26,7 +26,7 @@ import time
 from typing import Optional
 
 from app.state import ALARM, NOTICE, State
-from app.config import Config
+from app.config import Config, is_tec, max_c
 
 
 BY_MANUAL, BY_RUN = "수동", "측정"                # 히트건을 켠 주체
@@ -37,6 +37,10 @@ TRIP_MAX_C, TRIP_NO_TEMP, TRIP_MAX_ON = "차단 온도", "온도 못 읽음", "�
 
 class Rejected(Exception):
     """명령 거절. 문구를 그대로 사용자에게 돌려준다."""
+
+
+class TecError(Rejected):
+    """TEC 전원 장치 · 극성 보드 통신 오류(가열 장치 TEC). 측정 · 온도 시험은 이것을 샘플 실패가 아니라 장비 오류(전체 중지)로 본다."""
 
 
 class Safety:
@@ -187,8 +191,16 @@ class Safety:
         now = self.clock() if now is None else now
         return self.last_temp_t is not None and (now - self.last_temp_t) <= float(self.cfg["temp_stale_s"])
 
+    def dev_name(self) -> str:
+        """지금 가열 장치의 이름(문구용): 히트건 | TEC."""
+        return "TEC" if is_tec(self.cfg) else "히트건"
+
+    def max_c(self) -> float:
+        """지금 가열 장치의 차단 온도: 히트건 heater_max_c · TEC tec_max_c."""
+        return max_c(self.cfg)
+
     def reject_heater_on(self, by: str, thermometer_ok: bool, now: Optional[float] = None) -> Optional[str]:
-        """열선 켜기 판정. by = 켜려는 주체. 측정(BY_RUN)은 온도를 읽을 수 있어야 켠다. 수동(BY_MANUAL)은 온도계 조건을 보지 않는다.
+        """열선(TEC 면 출력) 켜기 판정. by = 켜려는 주체. 측정(BY_RUN)은 온도를 읽을 수 있어야 켠다. 수동(BY_MANUAL)은 온도계 조건을 보지 않는다.
         둘 다: 온도 값이 들어오고 있고 그 값이 차단 온도 이상이면 켜지 않는다."""
         now = self.clock() if now is None else now
         r = self.reject_relay_on()
@@ -196,9 +208,10 @@ class Safety:
             return r
         fresh = self.temp_fresh(now)
         if by != BY_MANUAL and not (thermometer_ok and fresh):
-            return "온도 측정 실패 · 히트건 켜기 불가"
-        if fresh and self.last_temp >= float(self.cfg["heater_max_c"]):
-            return "온도 %.0f °C · 차단 온도 %g °C 이상" % (self.last_temp, self.cfg["heater_max_c"])
+            return "온도 측정 실패 · %s 켜기 불가" % self.dev_name()
+        lim = self.max_c()
+        if fresh and self.last_temp >= lim:
+            return "온도 %.0f °C · 차단 온도 %g °C 이상" % (self.last_temp, lim)
         return None
 
     def element_turned_on(self, by: str = BY_RUN, now: Optional[float] = None):
@@ -230,16 +243,17 @@ class Safety:
         if self.element_on_t is None:
             return None
         now = self.clock() if now is None else now
+        name = self.dev_name()
         if self.last_temp is not None and self.last_temp_t is not None and self.last_temp_t >= self.element_on_t - 1e-9 \
-                and self.last_temp >= float(self.cfg["heater_max_c"]):
-            return TRIP_MAX_C, "온도 %.0f °C 도달 · 히트건 차단" % self.last_temp
+                and self.last_temp >= self.max_c():
+            return TRIP_MAX_C, "온도 %.0f °C 도달 · %s 차단" % (self.last_temp, name)
         if self.heater_by != BY_MANUAL:                              # 수동으로 켰을 때는 온도를 못 읽어도 끄지 않는다
             since = max(self.element_on_t, self.last_temp_t if self.last_temp_t is not None else -1e18)
             if now - since > float(self.cfg["temp_stale_s"]):
-                return TRIP_NO_TEMP, "온도 측정 실패 · 히트건 차단"
+                return TRIP_NO_TEMP, "온도 측정 실패 · %s 차단" % name
         if self.full_on_t is not None and now - self.full_on_t >= float(self.cfg["heater_max_on_s"]):
-            return TRIP_MAX_ON, "열선 %g초 연속 가동 · 차단" % self.cfg["heater_max_on_s"]
+            return TRIP_MAX_ON, "%s %g초 연속 가동 · 차단" % ("열선" if name == "히트건" else name, self.cfg["heater_max_on_s"])
         return None
 
 
-__all__ = ["Safety", "Rejected", "ALARM", "NOTICE", "BY_MANUAL", "BY_RUN", "TRIP_MAX_C", "TRIP_NO_TEMP", "TRIP_MAX_ON", "ESTOP_HOLD_S", "ESTOP_TEXT"]
+__all__ = ["Safety", "Rejected", "TecError", "ALARM", "NOTICE", "BY_MANUAL", "BY_RUN", "TRIP_MAX_C", "TRIP_NO_TEMP", "TRIP_MAX_ON", "ESTOP_HOLD_S", "ESTOP_TEXT"]

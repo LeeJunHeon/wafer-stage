@@ -9,6 +9,11 @@ const DEVS = [
   { key: "k2110", name: "온도계 K2110", cfg: "k2110_addr", list: "visa", conn: (v) => api("connect_meter", { kind: "k2110", addr: v }), off: () => api("disconnect_meter", { kind: "k2110" }) },
   { key: "k2450", name: "저항계 K2450", cfg: "k2450_addr", list: "visa", conn: (v) => api("connect_meter", { kind: "k2450", addr: v }), off: () => api("disconnect_meter", { kind: "k2450" }) },
   { key: "camera", name: "카메라", cfg: "camera_index", list: "cameras", conn: (v) => api("connect_camera", { index: parseInt(v, 10) }), off: () => api("disconnect_camera") },
+  /* 가열 장치 TEC 일 때만 보이는 줄: 전원 장치(VISA) · 극성 보드(LINX · 시리얼 - 사용 안 할 포트도 고를 수 있다 · 그 목록은 스테이지용) */
+  { key: "psu", name: "전원 장치", cfg: "tec_psu_addr", list: "visa", show: (c) => c.heat_source === "tec",
+    conn: (v) => api("connect_tec_psu", { addr: v }), off: () => api("disconnect_tec_psu") },
+  { key: "tecpol", name: "극성 보드", cfg: "tec_linx_port", list: "ports", anyPort: true, show: (c) => c.heat_source === "tec" && c.tec_polarity_mode === "linx",
+    conn: (v) => api("connect_tec_pol", { port: v }), off: () => api("disconnect_tec_pol") },
 ];
 const CORNER = ["A", "B", "C", "D"];
 const CORNER_AT = ["안쪽 왼쪽", "안쪽 오른쪽", "문 쪽 오른쪽", "문 쪽 왼쪽"];   // 꼭짓점 화면 이름(문 기준): 화면 왼쪽 위(안쪽 왼쪽)부터 시계 방향
@@ -91,8 +96,9 @@ function buildStep1() {
       setOff(b, "");
     });
     const stt = h("span", { class: "stt" }), resp = h("div", { class: "resp" });
-    prep[d.key] = { sel, btn: b, stt, resp, sig: "" };
-    return h("div", { class: "devrow" }, h("div", { class: "name", text: d.name }), sel, b, h("div", {}, stt, resp));
+    const row = h("div", { class: "devrow" }, h("div", { class: "name", text: d.name }), sel, b, h("div", {}, stt, resp));
+    prep[d.key] = { sel, btn: b, stt, resp, sig: "", row };
+    return row;
   });
   const auto = tk(h("input", { type: "checkbox", onchange: () => putSettings({ auto_connect: auto.checked }) }), "cfg:auto_connect");
   prep.auto = auto;
@@ -109,6 +115,9 @@ function renderStep1() {
   if (!prep.listAsked && dl.t == null && !dl.busy && !running()) { prep.listAsked = true; refreshDevices(true); }      // 처음 열 때 한 번 읽는다
   for (const d of DEVS) {
     const dev = S.devices[d.key], p = prep[d.key], on = dev.state === "연결", going = dev.state === "연결 중";
+    const shown = !d.show || d.show(c) || on;                 // TEC 줄: 가열 장치 TEC 일 때만(연결된 채면 끊을 수 있게 보인다)
+    p.row.style.display = shown ? "" : "none";
+    if (!shown) continue;
     const cls = { ok: "st-ok", warn: "st-warn", err: "st-err", off: "" }[dotOf(dev)];
     setKids(p.stt, h("i", { class: "dot " + dotOf(dev) }), h("span", { class: cls, text: dev.state + (dev.state === "오류" && dev.why ? " · " + dev.why : "") }));
     p.resp.textContent = on ? dev.info : "";
@@ -117,7 +126,8 @@ function renderStep1() {
     /* 선택 상자: 목록 + 고른 값. 고른 값(없으면 저장된 값)이 목록에 없으면 "COM5 (없음)" 항목으로 보이고 선택된 채로 둔다 */
     const saved = c[d.cfg] == null ? "" : String(c[d.cfg]);
     const want = (on || going) && dev.target ? dev.target : (p.sel.dataset.pick != null ? p.sel.dataset.pick : saved);
-    const opts = (dl[d.list] || []).map((o) => [String(o.value), o.label, !!o.blocked]);      // blocked = 사용 안 할 포트("COM4 · … (사용 안 함)") - 보이지만 고를 수 없다
+    const opts = (dl[d.list] || []).map((o) => [String(o.value), d.anyPort ? String(o.label).replace(/ \(사용 안 함\)$/, "") : o.label, !d.anyPort && !!o.blocked]);
+    /* blocked = 사용 안 할 포트("COM4 · … (사용 안 함)") - 스테이지 상자에서는 보이지만 고를 수 없다 · 극성 보드 상자는 그 포트를 쓴다 */
     if (!opts.some((o) => o[0] === want)) opts.unshift([want, want === "" ? "선택" : dl.t == null ? want : want + " (없음)", false]);
     const sig = JSON.stringify([opts, want]);
     if (sig !== p.sig) {                                       // 바뀔 때만 다시 그린다(펼쳐 놓은 목록이 닫히지 않게)

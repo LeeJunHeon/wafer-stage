@@ -197,6 +197,12 @@ V15 가 V14 에서 바뀐 점:
 - **사용 안 할 포트**(전체 설정 "연결", 기본 COM4): 선택 상자에 "(사용 안 함)" 으로 보이고 고를 수 없다. [연결] · 자동 연결 모두 열지 않는다.
 - 설정 기본값이 바뀌어도 `settings.json` 에 저장돼 있던 값은 그대로다. 예전 값(하강 간격 0.025 · 탐색 거리 5 mm 등)이 남아 있으면 전체 설정에서 확인한다.
 
+- **가열 장치 TEC**(전체 설정 "가열 장치" · 기본 히트건): TEC 를 고르면 판 밑 TEC 를 GPIB 전원 장치(기본 `GPIB0::6::INSTR` · 최대 14 V)로 돌리고
+  극성은 옛 Uno(LINX 펌웨어 · COM4 · 12번 핀 HIGH = 가열) · Mega 릴레이 · 고정(가열만) 중 하나로 바꾼다(LabVIEW 와 같은 기본값).
+  초기 설정 1 에 "전원 장치" · "극성 보드" 줄이 생기고(COM4 는 스테이지용 "사용 안 할 포트" 여도 극성 보드로는 열린다), 수동 제어 탭 릴레이 시험의 히트건 줄이 TEC 줄로 바뀐다
+  ([켜기] [끄기] [즉시 끄기] · 출력 %(−100 ~ 100) [적용] · [읽기]). 출력은 부호 있음(+ 가열 · − 냉각 · 냉각은 예비 냉각 · 냉각 단계만) · 극성은 0 V 에서만 바꾼다.
+  차단 온도는 "TEC 차단 온도"(기본 100 °C) · 열 모델 · 출력별 온도 표도 TEC 것을 따로 둔다(온도 시험 [환경 맞추기] 가 저장). 온도 시험은 [시작] · [최대 속도 재기] · [환경 맞추기] 만 된다.
+  전원 장치 명령은 설정의 틀(기본 SCPI `VOLT {v:.3f}` · `OUTP ON` …)로 보낸다 - 실제 모델의 명령은 처음 쓸 때 직접 명령(대상 "TEC 전원 장치" · 조회만)으로 확인한다.
 장비 목록은 프로그램을 실행한 컴퓨터 기준이다. 포트 · 측정 장비는 목록만 읽고 열지 않는다. 카메라는 0~3 번을 잠깐 열어 보고 열리는 것만 보인다(연결 중인 카메라는 열어 보지 않는다).
 포트를 여는 것은 [연결] 과 시작 때의 자동 연결뿐이다.
 
@@ -208,7 +214,7 @@ V15 가 V14 에서 바뀐 점:
   YYYY-MM-DD\HHMMSS_<묶음>\
     <이름>_0.10V_0.dat        회차 파일(LabVIEW 와 같은 형식: 첫 줄 "Temp   Resistance   ", 탭 · CRLF)
     <이름>_0.10V_merged.dat   머리글 없이 이어 붙인 것
-    <이름>_0.10V_control.csv  가열 제어 기록(점마다 경과 · 온도 · 저항 · 목표 온도 · 열선 · 송풍) - PC 에만
+    <이름>_0.10V_control.csv  가열 제어 기록(점마다 경과 · 온도 · 저항 · 목표 온도 · 열선 · 송풍 · TEC 면 끝에 극성 · TEC 전압) - PC 에만
     run.json · summary.csv · plate.jpg · graph_<시각>.png
     이전_<HHMMSS>\             같은 기록 안에서 다시 잰 샘플의 예전 .dat · merged · control.csv (새 파일은 원래 이름으로 쓴다)
 ```
@@ -229,7 +235,7 @@ NAS 폴더를 정해 두면 `<NAS>\연도\YYYYMMDD\<묶음>\` 에 .dat 만 복�
 | `POST /api/results/png?id=` | 그래프 그림(PNG)을 그 기록 폴더에 저장 |
 
 명령 이름은 `app/control.py` 의 `COMMANDS` 표에 있다(연결 · 장비 목록 `devices_refresh` · 이동 · 릴레이 · 히트건 `heater_on` · `heater_off` · `heater_element` · 읽기 · 초기 설정 단계 · 측정 · 결과 · 폴더 선택 `pick_folder` ·
-샘플 이동 `sample_goto(id, lower)` · `plate_goto(x, y, view, lower)` · 자동 순회 `tour_start` · `tour_stop`).
+TEC `tec_on` · `tec_off` · `tec_off_now` · `tec_power(pct)` · `tec_read` · `connect_tec_psu` · `connect_tec_pol` · 직접 명령 대상 `psu` · 샘플 이동 `sample_goto(id, lower)` · `plate_goto(x, y, view, lower)` · 자동 순회 `tour_start` · `tour_stop`).
 
 ## 시험
 ```

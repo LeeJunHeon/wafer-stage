@@ -187,7 +187,9 @@ function renderTempTest() {
   if (sig !== tt.condSig && !(tt.edit && tt.condView.contains(document.activeElement))) ttBuildCond();
   /* 진행 */
   const why = ttWhy();
-  for (const b of [tt.startBtn, tt.envBtn, tt.stepBtn, tt.beatBtn, tt.phaseBtn, tt.trimBtn, tt.maxBtn]) setOff(b, act ? "온도 시험 중" : why);
+  const tecNo = c.heat_source === "tec" ? (t.tec_only_no || "히트건 전용 · 가열 장치 TEC") : "";     // TEC: [시작] · [최대 속도 재기] · [환경 맞추기] 만
+  for (const b of [tt.startBtn, tt.envBtn, tt.maxBtn]) setOff(b, act ? "온도 시험 중" : why);
+  for (const b of [tt.stepBtn, tt.beatBtn, tt.phaseBtn, tt.trimBtn]) setOff(b, act ? "온도 시험 중" : tecNo || why);
   setSyncLine(tt.sync, devOk("stage") ? S.heater : null);
   setOff(tt.stopBtn, act ? "" : "시험 중 아님");
   setOff(tt.folderBtn, t.folder ? "" : "기록 폴더 없음 · 시험 뒤 생김");
@@ -195,7 +197,8 @@ function renderTempTest() {
   if (act) {
     const ht = S.heater || {};
     setKids(tt.prog, h("b", { text: (t.mode_text || "") + " · " + (t.phase || "") }), " · " + fmtDur(t.t || 0) + " · 현재 " + ttFmt(t.T, 1, " °C") + (t.sp != null ? " · 목표 " + ttFmt(t.sp, 1, " °C") : ""),
-      " · 열선 " + (ht.pct == null ? (ht.element ? "켜짐" : "꺼짐") : Number(ht.pct).toFixed(1) + " %" + (ht.method ? " (" + ht.method + ")" : "")) + (t.q != null ? " · 배율 " + Number(t.q).toFixed(2) : "") + " · 송풍 " + (ht.fan ? "켜짐" : "꺼짐") + " · 쿨러 " + ttCoolers(t.coolers),
+      (ht.source === "tec" ? " · TEC " + tecText(ht) : " · 열선 " + (ht.pct == null ? (ht.element ? "켜짐" : "꺼짐") : Number(ht.pct).toFixed(1) + " %" + (ht.method ? " (" + ht.method + ")" : ""))) +
+        (t.q != null ? " · 배율 " + Number(t.q).toFixed(2) : "") + (ht.source === "tec" ? "" : " · 송풍 " + (ht.fan ? "켜짐" : "꺼짐")) + " · 쿨러 " + ttCoolers(t.coolers),
       t.step_text ? h("b", { text: " · " + t.step_text }) : null,
       bootText(ht) ? h("span", { class: "st-warn", text: " · " + bootText(ht) }) : null);
   } else if (t.result) {

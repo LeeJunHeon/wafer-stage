@@ -120,10 +120,11 @@ class PowerControl:
     (예전 hold(목표) + τ × 기울기 ÷ gain(목표) 는 표 구간 경계에서 출력이 14.8 → 27.9 % · 33.9 → 58.7 % 로 뛰어 +7 °C 튀었다 - 2026-11-26 기록)
     (히트건이 내는 열이 표와 몇 배 다르든 q 가 따라가고, 목표가 올라가도 그 비율이 유지된다). 표가 없으면 q = 1 인 예전 PI."""
 
-    def __init__(self, cd, T_amb, q=1.0):
+    def __init__(self, cd, T_amb, q=1.0, u_min=0.0):
         self.m = ThermalModel(cd)
         self.kc, self.ti = self.m.gains()
         self.umax = float(cd.get("heater_max_pct", 100))
+        self.umin = min(0.0, float(u_min))                         # 아래 한계: 0(히트건 · TEC 가열) 또는 −냉각 최대(TEC 목표선 냉각 - 부호 있는 출력)
         self.T_amb = float(T_amb)
         self.q = min(Q_MAX, max(Q_MIN, float(q))) if self.m.has_curve else 1.0
         self.J = 0.0
@@ -154,7 +155,7 @@ class PowerControl:
         e = float(sp) - float(T)
         ff = self.ff(sp, slope_c_s)
         raw = self.q * ff + self.kc * e + self.J
-        sat_hi, sat_lo = raw > self.umax, raw < 0.0
+        sat_hi, sat_lo = raw > self.umax, raw < self.umin
         if not ((sat_hi and e > 0) or (sat_lo and e < 0)):
             self.J += self.kc * e * dt / self.ti
             if self.m.has_curve and ff >= FF_ADAPT and dt > 0:      # 적분 보정을 배율로 옮긴다(그 순간 출력은 그대로)
@@ -162,7 +163,7 @@ class PowerControl:
                 self.J -= (q2 - self.q) * ff
                 self.q = q2
             raw = self.q * ff + self.kc * e + self.J
-        self.u = max(0.0, min(self.umax, raw))
+        self.u = max(self.umin, min(self.umax, raw))
         return self.u
 
 
@@ -174,7 +175,7 @@ class LineControl:
     목표선이 움직여도 평균 때문에 뒤처지지 않는다). 온도 급변(_jump_check)은 heater_lead_filter_s 평균으로 본다.
     배운 배율은 heater.q 에 두어 다음 단계 · 다음 샘플이 이어받는다. 목표 도달 판정 등은 부르는 쪽이 순간 온도로 한다."""
 
-    def __init__(self, heater, cd, T_from, end_c, sign, now, rate_c_min, T_amb=None, on_change=None, slope0=0.0):
+    def __init__(self, heater, cd, T_from, end_c, sign, now, rate_c_min, T_amb=None, on_change=None, slope0=0.0, u_min=0.0):
         self.h = heater
         self.sign = 1 if sign > 0 else -1
         self.rate = float(rate_c_min)
@@ -191,7 +192,7 @@ class LineControl:
         self._buf = deque()
         self.Tf = None                                             # 마지막 걸러진 온도(heater_lead_filter_s 평균 - 기다림 판정)
         self._behind_t = None
-        self.pc = PowerControl(cd, float(T_from) if T_amb is None else T_amb, q=getattr(heater, "q", 1.0))
+        self.pc = PowerControl(cd, float(T_from) if T_amb is None else T_amb, q=getattr(heater, "q", 1.0), u_min=u_min)
         self.jump_c = float(cd.get("heater_jump_c", 4.0))          # 온도 급변 기준(걸러진 온도가 목표선에서 이만큼)
         self.jumps = []                                            # [{"t", "sp", "T", "d"}] - 급변마다 하나(d = 가장 크게 벗어난 폭 · 부호 있음 · 이어지는 동안 갱신)
         self._jump = None                                          # 이어지는 급변
@@ -260,7 +261,7 @@ class LineControl:
             self._held = True
             self.pc.t = now
             self.pc.J = 0.0
-            pct = round(max(0.0, min(self.pc.umax, self.pc.q * self.pc.ff(sp, self.slope))), 1)
+            pct = round(max(self.pc.umin, min(self.pc.umax, self.pc.q * self.pc.ff(sp, self.slope))), 1)
             if self.pct is None or abs(pct - self.pct) > 0.05:
                 self.h.power(pct)
                 self.pct = pct
@@ -299,7 +300,7 @@ class LineControl:
         if now - self.t_start < JUMP_SKIP_S + self.turn:          # 방향 전환 직후의 출렁임은 급변이 아니다
             return
         last = 0.0 if self.pct is None else float(self.pct)
-        room = (d > 0 and last > 0.05) or (d < 0 and last < self.pc.umax - 0.05)
+        room = (d > 0 and last > self.pc.umin + 0.05) or (d < 0 and last < self.pc.umax - 0.05)
         j = self._jump
         if j is None:
             if abs(d) >= self.jump_c and room:
@@ -487,6 +488,8 @@ def speed_warnings(table, heat_rate, cool_rate, start_c, off_c, end_c, band=SPEE
 
 
 class RelayHeater:
+    is_tec = False
+
     def __init__(self, ctrl):
         self.c = ctrl
 
@@ -542,3 +545,81 @@ class RelayHeater:
     def off(self):
         """열선 끔 → 송풍은 열선을 끈 때부터 heater_fan_after_s 뒤에 끈다."""
         self.c.heater_off(BY_RUN)
+
+
+class TecHeater:
+    """가열 장치 TEC(heat_source = tec): RelayHeater 와 같은 인터페이스. 켜고 끄는 순서 · 극성 · 안전은 Controller 의 TEC 층(tec_*)이 한 곳에서 정한다.
+    출력 %(pct)는 부호가 있다: + 가열 극성 · − 냉각 극성(냉각 단계에서만 - LineControl u_min). 극성 문턱 · 최소 간격도 Controller 가 지킨다.
+    송풍 · 스테이션 켜기 유지 · 송풍 늦게 끄기는 없다(fan_on = 출력 켜짐 · boot_hold 0 · fan_pending False)."""
+    is_tec = True
+
+    def __init__(self, ctrl):
+        self.c = ctrl
+
+    @property
+    def is_on(self):
+        """전원 장치 출력 켜짐."""
+        return bool(self.c.tec_out())
+
+    @property
+    def element_on(self):
+        return self.is_on and abs(float(self.c.tec_pct())) > 0
+
+    @property
+    def fan_on(self):
+        return self.is_on
+
+    @property
+    def pct(self):
+        """지금 출력 %(부호 있음 · + 가열 · − 냉각)."""
+        return float(self.c.tec_pct())
+
+    @property
+    def boot_hold(self):
+        return 0.0
+
+    @property
+    def q(self):
+        """TEC 목표선 제어가 배운 배율(Controller.tec_q - 히트건 heat_q 와 따로 · 프로그램을 켜면 1)."""
+        return float(getattr(self.c, "tec_q", 1.0))
+
+    @q.setter
+    def q(self, v):
+        self.c.tec_q = float(v)
+
+    @property
+    def fan_pending(self):
+        return False
+
+    @property
+    def can_cool(self):
+        """냉각 극성을 쓸 수 있는가(tec_cool_use 켬 · 극성 전환 방식이 고정이 아님)."""
+        return self.c.tec_can_cool()
+
+    def on(self):
+        """출력 켬(가열 극성 · 0 V)."""
+        self.c.tec_on(BY_RUN)
+
+    def power(self, pct):
+        self.c.tec_power(pct, BY_RUN)
+
+    def element(self, on):
+        """켬 = 가열 최대 출력(heater_max_pct) · 끔 = 0 V(출력은 켠 채)."""
+        self.c.tec_power(float(self.c.cfg["heater_max_pct"]) if on else 0.0, BY_RUN)
+
+    def polarity(self, which):
+        """단계 시작의 명시 전환(최소 간격 무시 · 0 V 에서만)."""
+        self.c.tec_set_polarity(which, BY_RUN)
+
+    def off(self):
+        """정상 끝: tec_off_ramp_v_s 로 0 V 까지 내린 뒤 출력 끔."""
+        self.c.tec_off(BY_RUN, ramp=True)
+
+    def off_now(self, why):
+        """차단 · 비상정지 · 오류 · 중지: 바로 끔."""
+        self.c.tec_off_urgent(why)
+
+
+def make_heater(ctrl):
+    """설정의 가열 장치(heat_source)로 측정 · 온도 시험의 가열 장치를 만든다(시작할 때마다)."""
+    return TecHeater(ctrl) if config_mod.is_tec(ctrl.cfg) else RelayHeater(ctrl)

@@ -105,6 +105,19 @@ class Lab:
         self.kick_tau_s = 12.0         # 꼭대기 뒤 줄어드는 시정수(s)
         self.kick_fn = None            # 스테이션을 켠 뒤 지난 초 | None(꺼짐)
         self._heat_prev = False
+        # TEC(가열 장치 TEC 시험만 - 기본은 꺼져 있어 히트건 시험은 그대로): 판 밑 TEC 가 판 전체를 데우거나 식힌다
+        self.tec = False               # True 면 판 밑에 TEC 가 있는 세계(주위 온도 tec_amb)
+        self.tec_amb = 24.0            # TEC 세계의 주위 온도(°C)
+        self.tec_heat_c_v = 6.0        # 가열 극성 1 V 당 정지 온도 오름(°C/V) - 14 V 면 주위 + 84 °C
+        self.tec_cool_c_v = 1.5        # 냉각 극성 1 V 당 정지 온도 내림(°C/V)
+        self.tec_pol_fn = lambda: 0    # 극성: +1 가열 · −1 냉각 · 0 끊김(시험이 극성 보드 · 릴레이에서 읽어 준다)
+        self.psu_addr = "GPIB0::6::INSTR"
+        self.psu_v = 0.0               # 전원 장치 설정 전압
+        self.psu_a = 0.0               # 전원 장치 전류 한도(0 = 없음)
+        self.psu_out = False
+        self.psu_r = 2.0               # TEC 저항(Ω) - 읽는 전류 = 전압 ÷ 저항
+        self.psu_log = []              # 받은 명령 (시계, 명령)
+        self.psu_fault = {"dead": False}   # dead = 응답 · 쓰기 모두 오류(통신 끊김)
 
     def dt_of(self, kind):
         """읽기 한 번의 장비 시간(s): kind "t" 온도 · "r" 저항."""
@@ -165,13 +178,15 @@ class Lab:
         keys = [None] + (list(range(len(w.samples))) if w is not None else [])
         n = max(1, int(dt / 0.25))
         d = dt / n
+        amb = self.tec_amb if self.tec else self.t_amb
+        shift = self._tec_shift()
         k = 1.0 - math.exp(-d / self.tau)
         for _ in range(n):
             self.g += (power - self.g) * (1.0 - math.exp(-d / self.tau_heater))
             for key in keys:
                 c = self._cell(key)
                 cooled = any_cool if (key is None or on is None) else (w.zone_relay(key) in on)
-                base = self.t_cool if cooled else self.t_amb
+                base = (self.t_cool if cooled else amb) + shift
                 target = base + (self.t_heat - base) * self.g if key == under else base
                 prev = c["T"]
                 c["T"] += (target - c["T"]) * k
@@ -181,12 +196,22 @@ class Lab:
                 elif c["T"] < prev:
                     c["m"] = min(c["m"], _sig((c["T"] - t_down) / self.width))
             cur = self._cell(under)["T"]
-            self.air += (self.t_amb + 0.25 * (cur - self.t_amb) - self.air) * (1.0 - math.exp(-d / 20.0))
+            self.air += (amb + 0.25 * (cur - amb) - self.air) * (1.0 - math.exp(-d / 20.0))
             if w is None:
                 seen = cur if self.pin_down() else self.air
             else:
                 seen = self._cell(touching)["T"] if touching is not None else self.air
             self.Ts += (seen - self.Ts) * (1.0 - math.exp(-d / self.tau_sensor))
+
+    def _tec_shift(self):
+        """TEC 가 정지 온도를 미는 양(°C): 극성 × 전압 × 계수(출력이 켜져 있을 때만)."""
+        if not self.tec or not self.psu_out or self.psu_v <= 0:
+            return 0.0
+        pol = int(self.tec_pol_fn() or 0)
+        v = self.psu_v
+        if self.psu_a > 0:
+            v = min(v, self.psu_a * self.psu_r)
+        return v * (self.tec_heat_c_v if pol > 0 else -self.tec_cool_c_v if pol < 0 else 0.0)
 
     def _kick(self):
         """스테이션 켠 직후 튐(°C): 열전대 값에 더한다."""
@@ -516,6 +541,75 @@ class _Res:
         return "0"
 
 
+class FakePsu:
+    """시험용 TEC 전원 장치(SCPI 만): *IDN? · *RST · *CLS · VOLT v · CURR a · OUTP ON|OFF · OUTP? · MEAS:VOLT? · MEAS:CURR? · SYST:ERR?.
+    모르는 명령은 오류 큐에 -113 · 읽는 전류 = 전압 ÷ lab.psu_r(출력 켜짐 · 한도 있으면 한도까지)."""
+
+    def __init__(self, lab, addr):
+        self.lab, self.addr = lab, addr
+        self.timeout = 5000
+        self.err = []
+        self.open_ = True
+
+    def _gate(self, cmd):
+        lab = self.lab
+        if not self.open_:
+            raise inst.VisaError("closed")
+        if lab.psu_fault.get("dead"):
+            raise TimeoutError("VI_ERROR_TMO")
+        with lab.lock:
+            lab._step()
+            lab.psu_log.append((lab.clock(), cmd))
+
+    def write(self, cmd):
+        self._gate(cmd)
+        lab = self.lab
+        u = cmd.strip().upper()
+        tok = u.split()
+        with lab.lock:
+            if u in ("*RST",):
+                lab.psu_v, lab.psu_out = 0.0, False
+            elif u == "*CLS":
+                self.err.clear()
+            elif tok and tok[0] in ("VOLT", ":VOLT", "SOUR:VOLT", ":SOUR:VOLT") and len(tok) == 2:
+                lab.psu_v = float(tok[1])
+            elif tok and tok[0] in ("CURR", ":CURR", "SOUR:CURR", ":SOUR:CURR") and len(tok) == 2:
+                lab.psu_a = float(tok[1])
+            elif tok and tok[0] in ("OUTP", ":OUTP") and len(tok) == 2 and tok[1] in ("ON", "1", "OFF", "0"):
+                lab.psu_out = tok[1] in ("ON", "1")
+            else:
+                self.err.append('-113,"Undefined header"')
+
+    def _amp(self):
+        lab = self.lab
+        if not lab.psu_out:
+            return 0.0
+        a = lab.psu_v / lab.psu_r
+        return min(a, lab.psu_a) if lab.psu_a > 0 else a
+
+    def query(self, cmd):
+        self._gate(cmd)
+        lab = self.lab
+        u = cmd.strip().upper()
+        if u == "*IDN?":
+            return "TEST,PSU-1,0001,1.0"
+        if u == "SYST:ERR?":
+            return self.err.pop(0) if self.err else '+0,"No error"'
+        if u in ("OUTP?", ":OUTP?"):
+            return "1" if lab.psu_out else "0"
+        if u in ("MEAS:VOLT?", ":MEAS:VOLT?"):
+            return "%.4f" % (lab.psu_v if lab.psu_out else 0.0)
+        if u in ("MEAS:CURR?", ":MEAS:CURR?"):
+            return "%.4f" % self._amp()
+        if u in ("VOLT?", ":VOLT?"):
+            return "%.4f" % lab.psu_v
+        self.err.append('-113,"Undefined header"')
+        return "0"
+
+    def close(self):
+        self.open_ = False
+
+
 ADDRS = ["ASRL4::INSTR", "ASRL5::INSTR", "USB0::0x05E6::0x2110::SIM0002::INSTR", "GPIB0::18::INSTR", "GPIB0::6::INSTR"]
 
 
@@ -543,6 +637,10 @@ class FakeRM:
             raise RuntimeError("시리얼 포트를 측정 장비로 열었음 (시험 실패)")
         if addr not in self.addrs and not inst.usb_no_serial(addr):   # 일련번호 없는 USB 주소는 실제 NI-VISA 처럼 첫 장비로 열린다
             raise RuntimeError("VI_ERROR_RSRC_NFOUND %s" % addr)
+        if getattr(self.lab, "tec", False) and addr == self.lab.psu_addr:      # TEC 세계에서만 전원 장치 주소를 전원 장치로 연다
+            r = FakePsu(self.lab, addr)
+            self.lab.dev["psu"] = r
+            return r
         if "2450" in addr or addr.startswith("GPIB"):
             r = _Res(self.lab, "2450", addr)
         elif "2110" in addr or addr.startswith("USB"):

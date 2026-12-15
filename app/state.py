@@ -9,8 +9,8 @@ import threading
 import time
 
 NOTICE, ALARM = "주의", "경보"
-DEVICES = ("stage", "k2110", "k2450", "camera")
-DEV_NAMES = {"stage": "스테이지", "k2110": "온도계 K2110", "k2450": "저항계 K2450", "camera": "카메라"}
+DEVICES = ("stage", "k2110", "k2450", "camera", "psu", "tecpol")      # psu · tecpol = 가열 장치 TEC 일 때만 쓰는 전원 장치 · 극성 보드
+DEV_NAMES = {"stage": "스테이지", "k2110": "온도계 K2110", "k2450": "저항계 K2450", "camera": "카메라", "psu": "TEC 전원 장치", "tecpol": "TEC 극성 보드"}
 
 
 class State:

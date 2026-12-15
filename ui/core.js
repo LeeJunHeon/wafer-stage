@@ -438,6 +438,11 @@ function stageToView(x, y) {
 }
 const DOT = { "연결": "ok", "연결 중": "warn", "오류": "err", "끊김": "off" };
 const dotOf = (d) => DOT[d.state] || "off";
+/* TEC 출력 한 마디 "꺼짐 / 가열 30.0 % / 냉각 15.0 % / 켜짐 0 V"(state.heater.tec) - 상태줄 · 온도 시험 진행 줄 */
+function tecText(ht) {
+  const t = (ht && ht.tec) || {}, p = Number(t.pct || 0);
+  return !t.output ? "꺼짐" : p > 0 ? "가열 " + p.toFixed(1) + " %" : p < 0 ? "냉각 " + (-p).toFixed(1) + " %" : "켜짐 0 V";
+}
 const devOk = (k) => S && S.devices[k].state === "연결";
 const running = () => !!(S && S.run && S.run.active);
 const touring = () => !!(S && S.tour && S.tour.active);            // 자동 순회 중(수동 제어 탭) - 서버가 손으로 하는 이동 · 릴레이 · 측정 · 설정을 막는다
@@ -464,12 +469,26 @@ function renderStatus() {
   const heaterOn = !!(ht.element || ht.fan);
   const cool = (c.cooler_relays || []).filter((n) => s.relays[n - 1]);
   const port = s.devices.stage.target ? "(" + s.devices.stage.target + ")" : "";
+  const tec = c.heat_source === "tec";
+  /* 가열 장치 TEC: 장비 점 하나(전원 장치 + LINX 면 극성 보드 - 나쁜 쪽) · 가열 장치 칸 "TEC 꺼짐 / 가열 n % / 냉각 n %" · 차단 = TEC 차단 온도 */
+  let heatEl, tecDev = null, maxC = c.heater_max_c != null ? c.heater_max_c : 110;
+  if (tec) {
+    const t = ht.tec || {}, rank = { err: 3, warn: 2, off: 1, ok: 0 };
+    const keys = c.tec_polarity_mode === "linx" ? ["psu", "tecpol"] : ["psu"];
+    const dot = keys.map((k) => dotOf(s.devices[k])).sort((a, b) => rank[b] - rank[a])[0];
+    tecDev = h("span", { class: "item", "data-tipk": "st.tec" }, h("i", { class: "dot " + dot }), "TEC");
+    heatEl = h("span", { class: "item " + (t.output ? "st-warn" : ""), "data-tipk": "st.heater" },
+      "TEC " + tecText(ht));
+    maxC = c.tec_max_c != null ? c.tec_max_c : 100;
+  } else {
+    heatEl = h("span", { class: "item " + (heaterOn ? "st-warn" : ""), "data-tipk": "st.heater" }, "히트건 " + heaterTxt);
+  }
   setKids($("#status"), 
-    dev("stage", "스테이지" + port), dev("k2110", "온도계"), dev("k2450", "저항계"), dev("camera", "카메라"),
+    dev("stage", "스테이지" + port), dev("k2110", "온도계"), dev("k2450", "저항계"), dev("camera", "카메라"), tecDev,
     posEl,
-    h("span", { class: "item " + (heaterOn ? "st-warn" : ""), "data-tipk": "st.heater" }, "히트건 " + heaterTxt),
+    heatEl,
     h("span", { class: "item", "data-tipk": "st.cooler" }, "쿨러 " + (unknown ? "—" : cool.length ? "켜짐 " + cool.join("·") : "꺼짐")),
-    h("span", { class: "safety", "data-tipk": "st.safety" }, "차단 " + (c.heater_max_c != null ? c.heater_max_c : 110) + " °C · 통신 감시 " + ((c.watchdog_ms || 2000) / 1000) + "초"));
+    h("span", { class: "safety", "data-tipk": "st.safety" }, "차단 " + maxC + " °C · 통신 감시 " + ((c.watchdog_ms || 2000) / 1000) + "초"));
 }
 let alarmSig = "";
 function renderAlarms() {

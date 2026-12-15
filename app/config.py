@@ -63,7 +63,7 @@ ITEMS = (
        Item("auto_connect", True, "bool", "시작 시 자동 연결",                          # 저장된 포트 · 주소 하나씩만 연다(찾아다니지 않는다)
             desc="시작할 때 저장된 포트 · 주소로 연결\n장비 없이 화면만 볼 때 끔"),
        Item("blocked_ports", ["COM4"], "list", "사용 안 할 포트",                       # COM4 = LabVIEW 용 Uno. 열면 그 장비가 재시작한다
-            desc="스테이지로 열지 않는 포트 · 다른 장비가 쓰는 포트\n선택 상자에서 고를 수 없고 연결도 거절"))
+            desc="스테이지로 열지 않음 · TEC 극성 보드(LINX)는 이 포트를 씀\n스테이지 선택 상자에서 고를 수 없고 스테이지 연결도 거절"))
     + _g("카메라",                                                                        # 실장비 기본값(v2 운용값): 장치 1 · 4080×3060 · MJPG · 노출 −5 · 화이트밸런스 5000 K · 초점 고정
          Item("plate_pick_mag", 4.0, "float", "돋보기 배율", "배", 1.5, 16,
               desc="크게 선택 · 크게 보기 창의 돋보기 배율 · 지금 화면 배율의 몇 배\n꼭짓점을 더 정확히 찍을 때 늘림"),
@@ -167,6 +167,70 @@ ITEMS = (
               desc="사진을 문 기준 화면(아래 = 문)으로 돌리는 각도 · 시계 방향\n저장 값은 그대로 · 화면에 그릴 때만 돌림"),
          Item("view_flip", False, "bool", "사진 좌우 뒤집기",
               desc="회전 전에 사진을 좌우로 뒤집음 · 카메라를 거울 방향으로 달았을 때만"))
+    + _g("가열 장치",                                                                      # 히트건(송풍 + 열선 · 펌웨어 hp) | TEC(판 아래 · GPIB 전원 장치 + 극성 전환)
+         Item("heat_source", "heatgun", "choice", "가열 장치", choices=(("heatgun", "히트건"), ("tec", "TEC (전원 장치)")),
+              common=True, desc="측정 · 온도 시험이 쓰는 가열 장치\n측정 · 시험 · 순회 중이거나 출력이 켜져 있으면 변경 불가"))
+    + _g("TEC",                                                                           # 가열 장치 TEC 일 때만 사용. 기본값 근거 = LabVIEW K2110 and K2450 for VO2_20250703.vi
+         Item("tec_psu_addr", "GPIB0::6::INSTR", "str", "전원 장치 주소",
+              desc="가열 장치 TEC 일 때만 사용 · TEC 전원 장치의 VISA 주소\n초기 설정 1 에서 선택 · 연결되면 자동 저장"),
+         Item("tec_max_volt", 14.0, "float", "TEC 최대 전압", "V", 1, 60,
+              desc="가열 장치 TEC 일 때만 사용 · 출력 100 % = 이 전압\n이보다 큰 전압은 보내지 않음 · LabVIEW max volt 14 V"),
+         Item("tec_max_a", 0.0, "float", "TEC 전류 한도", "A", 0, 20,
+              desc="가열 장치 TEC 일 때만 사용 · 연결 때 전원 장치에 보내는 전류 한도\n0 = 보내지 않음(전원 장치 앞판 값 그대로)"),
+         Item("tec_max_c", 100.0, "float", "TEC 차단 온도", "°C", 30, 200,
+              desc="가열 장치 TEC 일 때만 사용 · 히트건 차단 온도 대신 이 온도\n이 온도 이상이면 출력을 켜지 않고 켜져 있으면 끔"),
+         Item("tec_cool_use", True, "bool", "TEC 냉각 극성 사용",
+              desc="가열 장치 TEC 일 때만 사용 · 냉각 단계에서 극성을 바꿔 식힘\n끄면 가열 극성만 · 냉각은 자연 냉각"),
+         Item("tec_cool_max_pct", 100, "int", "TEC 냉각 최대 출력", "%", 0, 100,
+              desc="가열 장치 TEC 일 때만 사용 · 냉각 극성의 출력 상한"),
+         Item("tec_precool_pct", 15, "int", "TEC 예비 냉각 출력", "%", 0, 100,
+              desc="가열 장치 TEC 일 때만 사용 · 시작 온도까지 식힐 때 냉각 극성 출력\nLabVIEW 2 V ÷ 14 V"),
+         Item("tec_flip_pct", 3.0, "float", "극성 전환 문턱", "%", 0, 50,
+              desc="가열 장치 TEC 일 때만 사용 · 반대 극성을 이 크기 이상 원할 때만 극성 전환\n그 전에는 0 V"),
+         Item("tec_flip_min_s", 20.0, "float", "극성 전환 최소 간격", "s", 0, 600,
+              desc="가열 장치 TEC 일 때만 사용 · 극성을 바꾼 뒤 이 시간은 다시 바꾸지 않음"),
+         Item("tec_flip_wait_s", 1.0, "float", "극성 전환 대기", "s", 0, 10,
+              desc="가열 장치 TEC 일 때만 사용 · 극성 전환 순서 0 V → 대기 → 극성 → 대기 → 새 전압"),
+         Item("tec_off_ramp_v_s", 0.5, "float", "TEC 끄기 내림 속도", "V/s", 0, 20,
+              desc="가열 장치 TEC 일 때만 사용 · 정상 끝에서 0 V 까지 내리는 속도 · 0 = 바로\n차단 · 비상정지 · 오류 · 종료는 언제나 바로"),
+         Item("tec_polarity_mode", "linx", "choice", "TEC 극성 전환", choices=(("linx", "LINX 보드(옛 Uno)"), ("relay", "Mega 릴레이"), ("none", "고정 · 가열만")),
+              desc="가열 장치 TEC 일 때만 사용 · 극성을 바꾸는 장치\n고정이면 가열 극성만 · 냉각은 자연 냉각"),
+         Item("tec_linx_port", "COM4", "str", "극성 보드 포트",
+              desc="가열 장치 TEC · LINX 일 때만 사용 · 옛 Uno(LINX 펌웨어)의 시리얼 포트\n초기 설정 1 에서 선택 · 연결되면 자동 저장"),
+         Item("tec_linx_pin", 12, "int", "극성 보드 핀", "번", 0, 69,
+              desc="가열 장치 TEC · LINX 일 때만 사용 · 극성 디지털 출력 핀"),
+         Item("tec_linx_heat_high", True, "bool", "HIGH = 가열",
+              desc="가열 장치 TEC · LINX 일 때만 사용 · 켬 = 핀 HIGH 가 가열 · LOW 가 냉각\nLabVIEW 12번 HIGH = 가열"),
+         Item("tec_polarity_relay", 0, "int", "극성 릴레이", "번", 0, 10,
+              desc="가열 장치 TEC · Mega 릴레이 일 때만 사용 · 극성 릴레이 번호\n0 이면 TEC 켜기 거절"),
+         Item("tec_relay_heat_on", True, "bool", "릴레이 켬 = 가열",
+              desc="가열 장치 TEC · Mega 릴레이 일 때만 사용 · 켬 = 릴레이 켬이 가열"),
+         Item("tec_cut_relay", 0, "int", "TEC 차단 릴레이", "번", 0, 10,
+              desc="TEC 전원선에 직렬로 넣은 Mega 릴레이 · 0 = 없음\n전원 장치에는 통신 감시가 없음 · 이 릴레이가 있으면 PC · 통신이 끊길 때 보드 통신 감시가 TEC 전원을 끊음"),
+         Item("tec_cmd_idn", "*IDN?", "str", "전원 장치 이름 조회",
+              desc="연결 때 보내는 조회 · 빈 칸 = 보내지 않음\n모델 모름 · 연결 뒤 직접 명령 *IDN? 으로 모델 확인"),
+         Item("tec_cmd_init", "", "str", "전원 장치 시작 명령",
+              desc="연결 때 이름 조회 뒤 보내는 명령 · 빈 칸 = 보내지 않음"),
+         Item("tec_cmd_volt", "VOLT {v:.3f}", "str", "전압 명령 틀",
+              desc="{v} = 전압 · 빈 칸 = 보내지 않음 · 기본은 SCPI\nLabVIEW 아이콘이 VSET · OFF 라 VSET1:{v:.2f} 형식일 수 있음"),
+         Item("tec_cmd_curr", "CURR {a:.3f}", "str", "전류 한도 명령 틀",
+              desc="{a} = 전류 · 빈 칸 = 보내지 않음 · 기본은 SCPI"),
+         Item("tec_cmd_on", "OUTP ON", "str", "출력 켜기 명령",
+              desc="빈 칸 = 보내지 않음 · 기본은 SCPI\nVSET 형식 장비는 OUT1 일 수 있음"),
+         Item("tec_cmd_off", "OUTP OFF", "str", "출력 끄기 명령",
+              desc="빈 칸 = 보내지 않음 · 기본은 SCPI\nVSET 형식 장비는 OUT0 일 수 있음"),
+         Item("tec_cmd_meas_v", "MEAS:VOLT?", "str", "전압 읽기 조회",
+              desc="빈 칸 = 읽지 않음 · 기본은 SCPI\nVSET 형식 장비는 VOUT1? 일 수 있음"),
+         Item("tec_cmd_meas_i", "MEAS:CURR?", "str", "전류 읽기 조회",
+              desc="빈 칸 = 읽지 않음 · 기본은 SCPI\nVSET 형식 장비는 IOUT1? 일 수 있음"),
+         Item("tec_curve", "", "str", "TEC 출력별 온도 표",
+              desc="가열 장치 TEC 의 \"출력%:온도\" 표 · 히트건 표와 따로\n[환경 맞추기] 가 저장"),
+         Item("tec_model_k", None, "optfloat", "TEC 열 모델 이득", "°C/%", 0.01, 20, verify=True,
+              desc="가열 장치 TEC 의 출력 1 % 당 온도 · [환경 맞추기] 로 저장"),
+         Item("tec_model_tau_s", None, "optfloat", "TEC 열 모델 시간 상수", "s", 1, 3600, verify=True,
+              desc="가열 장치 TEC 의 시간 상수 · [환경 맞추기] 로 저장"),
+         Item("tec_model_theta_s", None, "optfloat", "TEC 열 모델 지연", "s", 0, 300, verify=True,
+              desc="가열 장치 TEC 의 지연 · [환경 맞추기] 로 저장"))
     + _g("히트건 안전",
          Item("heater_max_c", 110.0, "float", "히트건 차단 온도", "°C", 30, 300,
               desc="이 온도 이상이면 열선을 켜지 않고 켜져 있으면 끔\n가열 끝 온도보다 높게 설정"),
@@ -458,13 +522,14 @@ BY_KEY = {i.key: i for i in ITEMS}
 # JSON 글로 고치는 항목 중 그 값을 고치는 초기 설정 단계가 있는 것(전체 설정 요약 줄에 "초기 설정 7 에서 변경")
 STEP_NOTE = {"cooler_grid": "초기 설정 7 에서 변경", "photo_head_xy": "초기 설정 3 에서 변경"}
 
-PC_KEYS = frozenset({"stage_port", "k2110_addr", "k2450_addr", "data_dir", "auto_connect", "blocked_ports", "camera_index",
+PC_KEYS = frozenset({"stage_port", "k2110_addr", "k2450_addr", "tec_psu_addr", "tec_linx_port", "data_dir", "auto_connect", "blocked_ports", "camera_index",
                      "nas_dir", "nas_date_folder", "photo_head_xy", "contact_z_mm"})
 
 # 장비 값: 장비(한 대)에 딸린 값 - 코드 기본값이 그 장비의 값이다(배선 · 설치가 바뀌면 코드 기본값도 바꾼다). 전체 설정에 "장비 값" 표시
 DEVICE_KEYS = frozenset({"cooler_grid", "machine_front_side", "machine_right_side", "view_rot", "view_flip", "camera_focus_value",
                          "heater_fan_relay", "heater_element_relay", "cooler_relays", "heat_model_k", "heat_model_tau_s", "heat_model_theta_s",
-                         "heater_pwm_period_ms", "heater_boot_hold_s", "heater_out_mode", "heater_slot_ms", "heater_timing", "heat_curve"})
+                         "heater_pwm_period_ms", "heater_boot_hold_s", "heater_out_mode", "heater_slot_ms", "heater_timing", "heat_curve",
+                         "tec_curve", "tec_model_k", "tec_model_tau_s", "tec_model_theta_s"})
 
 # 기본값 이력(키 → 예전 기본값들): 저장된 값이 예전 기본값과 같으면 "바꾼 적 없음" 으로 보고 지운다(새 기본값을 따른다 - Config.load 한 번 · 로그 한 줄씩).
 # 기본값을 바꿀 때 예전 값을 여기에 더한다. 없어진 키는 REMOVED_KEYS 에(읽을 때 버리고 로그).
@@ -631,6 +696,62 @@ def problems(v: dict) -> list:
             out.append("Z 한도 고정 값 %g mm · Z 가동 범위 %g mm 이하 필요" % (v["z_floor_mm"], v["z_max_mm"]))
     if port_blocked(v["stage_port"], v["blocked_ports"]):
         out.append("스테이지 포트 %s · 사용 안 할 포트에 포함됨" % v["stage_port"])
+    out += tec_problems(v)
+    return out
+
+
+# ---- 가열 장치(heat_source): 히트건 | TEC ----
+TEC_SWAP = (("heat_curve", "tec_curve"), ("heat_model_k", "tec_model_k"), ("heat_model_tau_s", "tec_model_tau_s"), ("heat_model_theta_s", "tec_model_theta_s"))
+SOURCE_NAME = {"heatgun": "히트건", "tec": "TEC"}
+
+
+def is_tec(v) -> bool:
+    """가열 장치가 TEC 인가(예전 기록 · 설정에 값이 없으면 히트건)."""
+    return (v.get("heat_source") if hasattr(v, "get") else v["heat_source"]) == "tec"
+
+
+def max_c(v) -> float:
+    """그 가열 장치의 차단 온도: TEC = tec_max_c · 히트건 = heater_max_c."""
+    return float(v["tec_max_c"] if is_tec(v) else v["heater_max_c"])
+
+
+def heat_cd(v) -> dict:
+    """측정 · 온도 시험의 조건(cd): TEC 면 tec_curve · tec_model_* 를 지금 이름(heat_curve · heat_model_*)으로 넣는다(ThermalModel · PowerControl 은 이름을 바꾸지 않는다).
+    히트건이면 그대로(같은 dict 복사)."""
+    d = dict(v)
+    if is_tec(d):
+        for a, b in TEC_SWAP:
+            if b in d:
+                d[a] = d[b]
+    return d
+
+
+def heat_save_keys(kw, v) -> dict:
+    """[환경 맞추기] 저장: heat_curve · heat_model_* 이름의 값을 그 가열 장치의 키로(TEC 면 tec_*). 그 밖의 키는 그대로."""
+    if not is_tec(v):
+        return dict(kw)
+    m = dict(TEC_SWAP)
+    return {m.get(k, k): x for k, x in kw.items()}
+
+
+def tec_problems(v: dict) -> list:
+    """TEC 설정의 조합 검사: 극성 · 차단 릴레이가 송풍 · 열선 · 쿨러와 겹치거나 서로 같으면(0 은 검사 안 함) · 스테이지 포트 = 극성 보드 포트(TEC · LINX) ·
+    예비 냉각 출력 ≤ 냉각 최대 · 극성 전환 문턱 < 냉각 최대(냉각 사용일 때)."""
+    out = []
+    used = {int(v["heater_fan_relay"]): "송풍", int(v["heater_element_relay"]): "열선"}
+    used.update({int(n): "쿨러" for n in v["cooler_relays"]})
+    pol, cut = int(v.get("tec_polarity_relay", 0)), int(v.get("tec_cut_relay", 0))
+    for n, what in ((pol, "극성"), (cut, "TEC 차단")):
+        if n and n in used:
+            out.append("R%d %s 릴레이 · %s 릴레이와 겹침" % (n, what, used[n]))
+    if pol and pol == cut:
+        out.append("극성 · TEC 차단 릴레이 R%d 겹침" % pol)
+    if is_tec(v) and v.get("tec_polarity_mode") == "linx" and str(v["stage_port"]).strip().upper() == str(v.get("tec_linx_port", "")).strip().upper():
+        out.append("스테이지 포트 %s · 극성 보드 포트와 같음" % v["stage_port"])
+    if not int(v.get("tec_precool_pct", 0)) <= int(v.get("tec_cool_max_pct", 100)):
+        out.append("TEC 예비 냉각 출력 %d %% · 냉각 최대 출력 %d %% 이하 필요" % (v["tec_precool_pct"], v["tec_cool_max_pct"]))
+    if v.get("tec_cool_use", True) and not float(v.get("tec_flip_pct", 0)) < float(v.get("tec_cool_max_pct", 100)):
+        out.append("극성 전환 문턱 %g %% · 냉각 최대 출력 %d %% 미만 필요" % (v["tec_flip_pct"], v["tec_cool_max_pct"]))
     return out
 
 
@@ -638,8 +759,8 @@ def heat_problems(v: dict) -> list:
     """가열 · 냉각 온도와 가열 제어 · 릴레이 역할의 조합 검사. 자동 측정(problems)과 온도 시험(temptest_problems 와 같이)이 같이 쓴다."""
     out = []
     # ---- 온도 ----
-    if not float(v["run_heater_off_c"]) < float(v["heater_max_c"]):
-        out.append("가열 끝 온도 %g °C · 차단 온도 %g °C 미만 필요" % (v["run_heater_off_c"], v["heater_max_c"]))
+    if not float(v["run_heater_off_c"]) < max_c(v):
+        out.append("가열 끝 온도 %g °C · 차단 온도 %g °C 미만 필요" % (v["run_heater_off_c"], max_c(v)))
     if not float(v["run_cool_end_c"]) < float(v["run_heater_off_c"]):
         out.append("냉각 끝 온도 %g °C · 가열 끝 온도 %g °C 미만 필요" % (v["run_cool_end_c"], v["run_heater_off_c"]))
     if not float(v["run_start_c"]) < float(v["run_heater_off_c"]):

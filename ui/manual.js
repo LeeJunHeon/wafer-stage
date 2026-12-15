@@ -11,8 +11,8 @@
 
 const man = {};
 /* 직접 명령의 빠른 버튼: 서버가 받는 것만 둔다(스테이지 = 읽기 전용 허용 목록 · 측정 장비 = 조회만. K2450 의 READ? 는 재는 동작이라 [1회 측정] 을 쓴다) */
-const QUICK = { k2450: ["*IDN?", "SYST:ERR?", ":OUTP?"], k2110: ["*IDN?", "SYST:ERR?", "READ?"], stage: ["st", "rs", "p"] };
-const NEED = { stage: "스테이지 연결 필요", k2110: "온도계 연결 필요", k2450: "저항계 연결 필요" };
+const QUICK = { k2450: ["*IDN?", "SYST:ERR?", ":OUTP?"], k2110: ["*IDN?", "SYST:ERR?", "READ?"], stage: ["st", "rs", "p"], psu: ["*IDN?", "SYST:ERR?", "MEAS:VOLT?"] };
+const NEED = { stage: "스테이지 연결 필요", k2110: "온도계 연결 필요", k2450: "저항계 연결 필요", psu: "전원 장치 연결 필요 (초기 설정 1)" };
 
 function buildManual() {
   /* ---- 왼쪽: 카메라 ---- */
@@ -125,17 +125,32 @@ function buildManual() {
   man.relWhy = h("div", { class: "why hidden" });
   man.tt = btn("온도 시험", openTempTest);
   man.ttLine = h("span", { class: "small nowrap" });
-  const relay = h("div", { class: "panel" }, h("h3", { text: "릴레이 시험" }),
+  /* TEC 줄(가열 장치 TEC 일 때만 - 히트건 줄 대신) */
+  man.tOn = tk(btn("켜기", () => api("tec_on")), "tec.on");
+  man.tOff = tk(btn("끄기", () => api("tec_off")), "tec.off");
+  man.tNow = tk(btn("즉시 끄기", () => api("tec_off_now")), "tec.offnow");
+  man.tPct = tk(h("input", { type: "number", class: "num", min: "-100", max: "100", step: "0.1", value: "30" }), "tec.pctIn");
+  man.tPctGo = tk(btn("적용", () => { const v = parseFloat(man.tPct.value); if (!isFinite(v)) { toast("출력 % 숫자 필요"); return; } api("tec_power", { pct: Math.round(v * 10) / 10 }); }), "tec.apply");
+  man.tRead = tk(btn("읽기", () => api("tec_read")), "tec.read");
+  man.tState = h("div", { class: "small" });
+  man.hgRows = [
     h("div", { class: "row" }, h("span", { class: "lbl small", text: "히트건" }), man.hOn, man.hEl, man.hOff, man.hNow, man.hState),
     h("div", { class: "row" }, h("span", { class: "lbl small", text: "열선 출력" }), man.hPct, small("%"), man.hPctGo, man.hPctNow),
     man.hSync,
-    h("div", { class: "small", text: "켜는 순서: 열선 → 송풍(자동) · 출력은 송풍 켜진 동안만" }),
+    h("div", { class: "small", text: "켜는 순서: 열선 → 송풍(자동) · 출력은 송풍 켜진 동안만" })];
+  man.tecRows = [
+    h("div", { class: "row" }, h("span", { class: "lbl small", text: "TEC" }), man.tOn, man.tOff, man.tNow),
+    h("div", { class: "row" }, h("span", { class: "lbl small", text: "출력" }), man.tPct, small("%"), man.tPctGo, man.tRead),
+    man.tState,
+    h("div", { class: "small", text: "+ 가열 · − 냉각 · 극성은 0 V 에서 전환" })];
+  const relay = h("div", { class: "panel" }, h("h3", { text: "릴레이 시험" }),
+    ...man.hgRows, ...man.tecRows,
     h("div", { class: "row" }, h("span", { class: "lbl small", text: "쿨러" }), man.coolBox, h("span", { class: "sp" }), man.allOff),
     h("div", { class: "row" }, h("span", { class: "lbl small", text: "온도" }), man.tt, man.ttLine),
     man.relWhy);
 
   /* ---- 오른쪽 맨 아래: 직접 명령(작게 - 결과는 최근 몇 줄만 보이는 상자, 넘치면 그 안에서만 스크롤) ---- */
-  man.target = tk(h("select", { onchange: () => { man.quick(); } }, h("option", { value: "k2450", text: "저항계 K2450" }), h("option", { value: "k2110", text: "온도계 K2110" }), h("option", { value: "stage", text: "스테이지" })), "man.target");
+  man.target = tk(h("select", { onchange: () => { man.quick(); } }, h("option", { value: "k2450", text: "저항계 K2450" }), h("option", { value: "k2110", text: "온도계 K2110" }), h("option", { value: "stage", text: "스테이지" }), h("option", { value: "psu", text: "TEC 전원 장치" })), "man.target");
   man.quickBox = h("span", { class: "quick" });
   man.line = tk(h("input", { type: "text", class: "grow mono", spellcheck: "false", placeholder: "한 줄 입력", onkeydown: (e) => { if (e.key === "Enter") sendRaw(); } }), "man.line");
   man.log = h("div", { id: "cmd-log" });
@@ -146,6 +161,27 @@ function buildManual() {
     h("div", { class: "row" }, man.quickBox, man.line, btn("전송", sendRaw)), man.log);
   const right = h("div", { class: "col", id: "man-right" }, measure, relay, cmd);
   setKids($("#tab-manual"), left, right);
+}
+/* TEC 줄: 가열 장치 TEC 일 때만 보이고 히트건 줄은 숨긴다 */
+function renderTec(c, ht, busy, busyText, ttOn, locked) {
+  const tec = c.heat_source === "tec";
+  for (const r of man.hgRows) r.classList.toggle("hidden", tec);
+  for (const r of man.tecRows) r.classList.toggle("hidden", !tec);
+  if (!tec) return;
+  const t = ht.tec || {}, psu = devOk("psu"), on = !!t.output;
+  const block = busy ? busyText : ttOn ? "온도 시험 중 · 창의 [정지] 사용" : !psu ? NEED.psu : t.problem || "";
+  setOff(man.tOn, block || (locked ? "비상정지 해제 필요" : on ? "TEC 켜짐" : ""));
+  setOff(man.tOff, (busy ? busyText : ttOn ? "온도 시험 중 · 창의 [정지] 사용" : !psu ? NEED.psu : "") || (on ? "" : "TEC 꺼짐"));
+  setOff(man.tNow, psu ? "" : NEED.psu);                            // 즉시 끄기는 측정 · 온도 시험 중에도 된다
+  const pw = block || (!on ? "TEC 꺼짐 · [켜기] 먼저" : "");
+  setOff(man.tPct, pw); setOff(man.tPctGo, pw);
+  setOff(man.tRead, psu ? "" : NEED.psu);
+  if (!psu) { man.tState.textContent = NEED.psu; man.tState.className = "small"; return; }
+  const p = Number(t.pct || 0);
+  const rd = t.v_read == null && t.i_read == null ? "읽음 —" : "읽음 " + (t.v_read == null ? "—" : Number(t.v_read).toFixed(2) + " V") + " " + (t.i_read == null ? "—" : Number(t.i_read).toFixed(2) + " A");
+  man.tState.textContent = (on ? "출력 켜짐 · " + (p < 0 ? "냉각 " : "가열 ") + Math.abs(p).toFixed(0) + " % · " + Number(t.volt_set || 0).toFixed(2) + " V" : "출력 꺼짐") + " · " + rd +
+    (t.can_cool ? "" : " · 냉각 불가");
+  man.tState.className = "small" + (on ? " st-warn" : "");
 }
 /* 판 사진에서 누른 자리(사진의 비율 0~1)로 클릭 이동 - 작은 사진 · [크게 보기] 창이 같은 규칙([클릭 이동] 켬 · 측정 중 아님) */
 async function plateClick(fx, fy) {
@@ -425,6 +461,7 @@ function renderManual() {
     : !ht.fan ? "송풍 켠 뒤 적용" : "현재 " + (ht.pct == null ? "—" : Number(ht.pct).toFixed(1)) + " %" + (ht.method ? " · " + ht.method : "");
   man.hState.textContent = heaterText(ht);
   man.hState.className = "small nowrap" + (hOn ? " st-warn" : "");
+  renderTec(c, ht, busy, busyText, ttOn, locked);
   const cool = c.cooler_relays || [];
   const sig = JSON.stringify(cool);
   if (sig !== man.coolSig) {

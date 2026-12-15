@@ -30,6 +30,8 @@ class HeaterLog:
 
     def _active(self):
         c = self.c
+        if c.tec_mode():                                            # 가열 장치 TEC: 전원 장치 출력이 켜진 동안(송풍 · 열선 칸 = 출력 켜짐 · 출력 ≠ 0)
+            return bool(c.tec_out())
         return bool(c.stage.connected and (c._heater_on() or c.heater_fan_pending()))
 
     def _who(self):
@@ -98,9 +100,16 @@ class HeaterLog:
                 ht = c.state.get("heater") or {}
                 cool = [n for n in c._roles()[2] if c._relay_is_on(n)]
                 lt = time.localtime()
+                if c.tec_mode():                                    # 출력 % 는 부호 있음(− 냉각) · 출력 방식 칸 = 극성 · 보낸 전압
+                    tec = ht.get("tec") or {}
+                    pct, meth = c.tec_pct(), "TEC %s %.2f V" % (tec.get("polarity_text") or "", float(tec.get("volt_set") or 0.0))
+                    fan, el, boot = c.tec_out(), c.tec_out() and c.tec_pct() != 0, 0.0
+                else:
+                    pct, meth = c.heater_pct(), ht.get("method") or ""
+                    fan, el, boot = c._fan_on(), c._element_on(), c.boot_left()
                 row = "%s.%d,%.2f,%s,%.1f,%s,%d,%d,%.1f,%s,%s\r\n" % (
                     time.strftime("%H:%M:%S", lt), int((time.time() % 1) * 10), now - self._t0, "" if T is None else "%.3f" % float(T),
-                    c.heater_pct(), ht.get("method") or "", 1 if c._fan_on() else 0, 1 if c._element_on() else 0, c.boot_left(),
+                    pct, meth, 1 if fan else 0, 1 if el else 0, boot,
                     " ".join("R%d" % n for n in cool), self._who())
                 self._f.write(row)
                 self._f.flush()
